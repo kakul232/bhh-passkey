@@ -1,0 +1,14 @@
+{
+  "name": "bhh-passkey",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Vercel Serverless WebAuthn Passkey API for Barman Homoeo Hall",
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.0",
+    "firebase-admin": "^14.6.0"
+  },
+  "overrides": {
+    "jose": "^5.9.6"
+  }
+}
