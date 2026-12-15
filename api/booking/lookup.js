@@ -28,7 +28,13 @@ export async function handleBookingLookup(req, res, deps = {}) {
     }
 
     const db = deps.db || getAdminDb();
-    const snap = await db.collection('appointments').doc(bookingId).get();
+    let snap = await db.collection('appointments').doc(bookingId).get();
+    if (!snap.exists) {
+      const querySnap = await db.collection('appointments').where('id', '==', bookingId).limit(1).get();
+      if (!querySnap.empty) {
+        snap = querySnap.docs[0];
+      }
+    }
     if (!snap.exists) {
       return res.status(404).json({ error: `No appointment found with Booking ID "${bookingId}".` });
     }
