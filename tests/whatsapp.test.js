@@ -1,0 +1,359 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizeWhatsAppPhone } from '../api/whatsapp/_lib/metaClient.js';
+import { handleBookingConfirmation } from '../api/whatsapp/booking-confirmation.js';
+import { handleFeedbackRequest } from '../api/whatsapp/feedback-request.js';
+import { handleProcessFeedbackQueue } from '../api/whatsapp/process-feedback-queue.js';
+import { handleWebhook } from '../api/whatsapp/webhook.js';
+
+function createMockRes() {
+  const res = {
+    statusCode: 200,
+    headers: {},
+    body: null,
+    setHeader(k, v) {
+      this.headers[k] = v;
+    },
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload) {
+      this.body = payload;
+      return this;
+    },
+    send(payload) {
+      this.body = payload;
+      return this;
+    },
+    end() {
+      return this;
+    }
+  };
+  return res;
+}
+
+function createMockDb(initial = {}) {
+  const store = {
+    clinic_config: { ...(initial.clinic_config || {}) },
+    appointments: { ...(initial.appointments || {}) },
+    shared_prescriptions: { ...(initial.shared_prescriptions || {}) },
+    whatsapp_logs: []
+  };
+
+  return {
+    store,
+    collection(name) {
+      if (name === 'whatsapp_logs') {
+        return {
+          async add(entry) {
+            store.whatsapp_logs.push(entry);
+            return { id: `log-${store.whatsapp_logs.length}` };
+          }
+        };
+      }
+      if (name === 'appointments') {
+        return {
+          doc(id) {
+            return {
+              async get() {
+                const data = store[name][id];
+                return { exists: Boolean(data), id, data: () => data };
+              },
+              async update(patch) {
+                store[name][id] = { ...(store[name][id] || {}), ...patch };
+              },
+              async set(data) {
+                store[name][id] = { ...(store[name][id] || {}), ...data };
+              }
+            };
+          },
+          where(field, op, value) {
+            const filters = [{ field, op, value }];
+            const queryObj = {
+              where(f2, o2, v2) {
+                filters.push({ field: f2, op: o2, value: v2 });
+                return queryObj;
+              },
+              limit() {
+                return queryObj;
+              },
+              async get() {
+                const docs = Object.entries(store.appointments)
+                  .filter(([, apt]) => filters.every(({ field: f, op: o, value: v }) => {
+                    if (o === '==') return apt[f] === v;
+                    if (o === '<=') return typeof apt[f] === 'string' && apt[f] <= v;
+                    return false;
+                  }))
+                  .map(([id, apt]) => ({
+                    id,
+                    data: () => apt,
+                    ref: {
+                      async update(patch) {
+                        store.appointments[id] = { ...store.appointments[id], ...patch };
+                      }
+                    }
+                  }));
+                return { docs };
+              }
+            };
+            return queryObj;
+          }
+        };
+      }
+      return {
+        doc(id) {
+          return {
+            async get() {
+              const data = store[name]?.[id];
+              return { exists: Boolean(data), id, data: () => data };
+            },
+            async set(data) {
+              store[name] = store[name] || {};
+              store[name][id] = { ...(store[name][id] || {}), ...data };
+            }
+          };
+        }
+      };
+    }
+  };
+}
+
+test('normalizeWhatsAppPhone adds 91 prefix for 10-digit Indian numbers', () => {
+  assert.equal(normalizeWhatsAppPhone('9876543210'), '919876543210');
+  assert.equal(normalizeWhatsAppPhone('09876543210'), '919876543210');
+  assert.equal(normalizeWhatsAppPhone('+91 69007 12477'), '916900712477');
+});
+
+test('booking-confirmation sends once, logs, and is idempotent on repeat', async () => {
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+
+  const db = createMockDb({
+    clinic_config: { settings: { whatsappAutoBookingEnabled: true, whatsappDefaultLang: 'en' } },
+    appointments: {
+      'BHH-2026-00001': {
+        id: 'BHH-2026-00001',
+        patientName: 'Test Patient',
+        patientPhone: '9876543210',
+        date: '2026-12-16',
+        timeSlot: '10:00 AM',
+        status: 'Confirmed',
+        whatsappOptIn: true
+      }
+    }
+  });
+
+  let fetchCalls = 0;
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { messages: [{ id: 'wamid.booking.1' }] };
+      }
+    };
+  };
+
+  const res1 = createMockRes();
+  await handleBookingConfirmation(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00001' } },
+    res1,
+    { db, fetchImpl }
+  );
+  assert.equal(res1.statusCode, 200);
+  assert.equal(res1.body.ok, true);
+  assert.equal(res1.body.messageId, 'wamid.booking.1');
+  assert.equal(fetchCalls, 1);
+
+  const res2 = createMockRes();
+  await handleBookingConfirmation(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00001' } },
+    res2,
+    { db, fetchImpl }
+  );
+  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.body.skipped, true);
+  assert.equal(res2.body.reason, 'already_sent');
+  assert.equal(fetchCalls, 1);
+});
+
+test('booking-confirmation respects whatsappOptIn: false', async () => {
+  const db = createMockDb({
+    clinic_config: { settings: { whatsappAutoBookingEnabled: true } },
+    appointments: {
+      'BHH-2026-00002': {
+        id: 'BHH-2026-00002',
+        patientName: 'Opted Out',
+        patientPhone: '9876543210',
+        whatsappOptIn: false
+      }
+    }
+  });
+
+  const res = createMockRes();
+  await handleBookingConfirmation(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00002' } },
+    res,
+    { db }
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.skipped, true);
+  assert.equal(res.body.reason, 'opted_out');
+});
+
+test('feedback-request defers when delayed mode is active and sends in immediate mode', async () => {
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+
+  const db = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoFeedbackEnabled: true,
+        whatsappFeedbackTimingMode: 'delayed'
+      }
+    },
+    appointments: {
+      'BHH-2026-00003': {
+        id: 'BHH-2026-00003',
+        patientName: 'Feedback Patient',
+        patientPhone: '9876543210',
+        status: 'Completed',
+        whatsappOptIn: true
+      }
+    }
+  });
+
+  const resDeferred = createMockRes();
+  await handleFeedbackRequest(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00003' } },
+    resDeferred,
+    { db }
+  );
+  assert.equal(resDeferred.body.deferred, true);
+
+  db.store.clinic_config.settings.whatsappFeedbackTimingMode = 'immediate';
+  const resSent = createMockRes();
+  await handleFeedbackRequest(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00003' } },
+    resSent,
+    {
+      db,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return { messages: [{ id: 'wamid.fb.1' }] };
+        }
+      })
+    }
+  );
+  assert.equal(resSent.statusCode, 200);
+  assert.equal(resSent.body.messageId, 'wamid.fb.1');
+  assert.ok(db.store.appointments['BHH-2026-00003'].rxShareToken.length >= 12);
+});
+
+test('process-feedback-queue only sends for appointments past delayMinutes', async () => {
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_CRON_SECRET = 'cron-secret-123';
+
+  const nowMs = Date.parse('2026-12-16T10:00:00.000Z');
+  const db = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoFeedbackEnabled: true,
+        whatsappFeedbackTimingMode: 'delayed',
+        whatsappFeedbackDelayMinutes: 90
+      }
+    },
+    appointments: {
+      'BHH-2026-OLD': {
+        id: 'BHH-2026-OLD',
+        patientName: 'Ready Patient',
+        patientPhone: '9876543210',
+        status: 'Completed',
+        completedAt: '2026-12-16T08:00:00.000Z',
+        whatsappOptIn: true
+      },
+      'BHH-2026-NEW': {
+        id: 'BHH-2026-NEW',
+        patientName: 'Too Recent',
+        patientPhone: '9876543211',
+        status: 'Completed',
+        completedAt: '2026-12-16T09:30:00.000Z',
+        whatsappOptIn: true
+      }
+    }
+  });
+
+  const res = createMockRes();
+  await handleProcessFeedbackQueue(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer cron-secret-123' }
+    },
+    res,
+    {
+      db,
+      nowMs,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return { messages: [{ id: 'wamid.queue.1' }] };
+        }
+      })
+    }
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.sent, 1);
+  assert.ok(db.store.appointments['BHH-2026-OLD'].whatsappFeedbackSentAt);
+  assert.equal(db.store.appointments['BHH-2026-NEW'].whatsappFeedbackSentAt, undefined);
+});
+
+test('webhook verifies Meta hub challenge and logs delivery statuses', async () => {
+  process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = 'verify-me';
+  const resGet = createMockRes();
+  await handleWebhook(
+    {
+      method: 'GET',
+      query: {
+        'hub.mode': 'subscribe',
+        'hub.verify_token': 'verify-me',
+        'hub.challenge': 'challenge-ok'
+      }
+    },
+    resGet
+  );
+  assert.equal(resGet.statusCode, 200);
+  assert.equal(resGet.body, 'challenge-ok');
+
+  const db = createMockDb();
+  const resPost = createMockRes();
+  await handleWebhook(
+    {
+      method: 'POST',
+      body: {
+        entry: [
+          {
+            changes: [
+              {
+                value: {
+                  statuses: [{ id: 'wamid.1', recipient_id: '919876543210', status: 'delivered', timestamp: '1700000000' }]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    resPost,
+    { db }
+  );
+  assert.equal(resPost.statusCode, 200);
+  assert.equal(db.store.whatsapp_logs.length, 1);
+  assert.equal(db.store.whatsapp_logs[0].status, 'delivered');
+});

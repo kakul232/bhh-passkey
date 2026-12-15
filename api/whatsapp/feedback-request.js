@@ -1,0 +1,129 @@
+import { getAdminDb, handleCors, sendError } from '../_lib/passkeyServer.js';
+import {
+  buildFeedbackComponents,
+  ensureRxShareToken,
+  getClinicSettings,
+  isValidBookingId,
+  isValidWhatsAppPhone,
+  normalizeWhatsAppPhone,
+  resolveTemplateTarget,
+  sendTemplateMessage,
+  writeWhatsAppLog
+} from './_lib/metaClient.js';
+
+/**
+ * Send immediate post-visit feedback & follow-up WhatsApp template for a completed consultation.
+ */
+export async function handleFeedbackRequest(req, res, deps = {}) {
+  if (handleCors(req, res)) return;
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const bookingId = String(req.body?.bookingId || '').trim();
+    if (!isValidBookingId(bookingId)) {
+      return res.status(400).json({ error: 'Valid bookingId is required.' });
+    }
+
+    const db = deps.db || getAdminDb();
+    const fetchImpl = deps.fetchImpl || fetch;
+
+    const clinicSettings = await getClinicSettings(db);
+    if (clinicSettings.whatsappAutoFeedbackEnabled === false) {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
+    }
+
+    if (clinicSettings.whatsappFeedbackTimingMode === 'delayed') {
+      return res.status(200).json({ ok: true, deferred: true, reason: 'delayed_mode' });
+    }
+
+    const aptRef = db.collection('appointments').doc(bookingId);
+    const aptSnap = await aptRef.get();
+    if (!aptSnap.exists) {
+      return res.status(404).json({ error: 'Appointment not found.' });
+    }
+
+    const apt = { id: aptSnap.id, ...aptSnap.data() };
+    if (apt.status !== 'Completed') {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'not_completed' });
+    }
+    if (apt.whatsappOptIn === false) {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'opted_out' });
+    }
+    if (apt.whatsappFeedbackSentAt) {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'already_sent' });
+    }
+
+    const to = normalizeWhatsAppPhone(apt.patientPhone);
+    if (!isValidWhatsAppPhone(to)) {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'invalid_phone' });
+    }
+
+    const rxShareToken = await ensureRxShareToken(db, apt);
+    const { templateName, languageCodes } = resolveTemplateTarget(
+      'feedback',
+      clinicSettings,
+      apt.preferredLang
+    );
+    const components = buildFeedbackComponents(apt, rxShareToken);
+
+    const results = [];
+    for (const languageCode of languageCodes) {
+      const result = await sendTemplateMessage({
+        to,
+        templateName,
+        languageCode,
+        components,
+        fetchImpl
+      });
+      results.push({ languageCode, ...result });
+
+      await writeWhatsAppLog(db, {
+        type: 'feedback_request',
+        bookingId,
+        to,
+        templateName,
+        languageCode,
+        status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
+        messageId: result.messageId || null,
+        error: result.error || result.reason || null
+      });
+    }
+
+    const primarySuccess = results.find((r) => r.ok);
+    if (!primarySuccess) {
+      const skipped = results.every((r) => r.skipped);
+      if (skipped) {
+        return res.status(200).json({
+          ok: true,
+          skipped: true,
+          reason: results[0]?.reason || 'whatsapp_not_configured'
+        });
+      }
+      return res.status(502).json({
+        ok: false,
+        error: results[0]?.error || 'Failed to send feedback WhatsApp message.'
+      });
+    }
+
+    const sentAt = new Date().toISOString();
+    await aptRef.update({
+      whatsappFeedbackSentAt: sentAt,
+      whatsappFeedbackMessageId: primarySuccess.messageId || null
+    });
+
+    return res.status(200).json({
+      ok: true,
+      bookingId,
+      messageId: primarySuccess.messageId || null,
+      sentAt
+    });
+  } catch (err) {
+    return sendError(res, err, 'Could not process feedback WhatsApp message.');
+  }
+}
+
+export default async function handler(req, res) {
+  return handleFeedbackRequest(req, res);
+}
