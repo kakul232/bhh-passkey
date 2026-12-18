@@ -19,7 +19,7 @@ Vercel Serverless WebAuthn Passkey API for **Barman Homoeo Hall** (`barmanhomoeo
 - `PASSKEY_CHALLENGE_SECRET`
 - `WEBAUTHN_RP_ID` (`barmanhomoeohall.in`)
 - `WEBAUTHN_ORIGIN` (`https://barmanhomoeohall.in,https://www.barmanhomoeohall.in,https://barmanhomoeohall-live.web.app,http://localhost:3000`)
-- `DR_EMAIL_ID` (`['dr.barmanhomeohall@gmail.com', 'kakul232@gmail.com']`)
+- `DR_EMAIL_ID` (`[]`)
 - `WHATSAPP_PHONE_NUMBER_ID`
 - `WHATSAPP_ACCESS_TOKEN`
 - `WHATSAPP_WEBHOOK_VERIFY_TOKEN`
