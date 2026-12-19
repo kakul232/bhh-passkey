@@ -14,7 +14,9 @@ const ALLOWED_EVENTS = new Set([
   'next_patient',
   'on_hold',
   'resumed',
-  'completed'
+  'completed',
+  'feedback_submitted',
+  'patient_message'
 ]);
 
 const ALLOWED_ROLES = new Set(['patient', 'doctor', 'attendance']);
@@ -43,11 +45,27 @@ export async function handlePushSend(req, res, deps = {}) {
 
     if (role === 'doctor' || role === 'attendance') {
       const aptSnap = await db.collection('appointments').doc(bookingId).get();
-      if (!aptSnap.exists) {
+      let feedback = null;
+      let patientMessage = null;
+      if (eventType === 'feedback_submitted') {
+        const fbSnap = await db.collection('patient_feedbacks').doc(bookingId).get();
+        if (fbSnap.exists) {
+          feedback = fbSnap.data() || {};
+        }
+      } else if (eventType === 'patient_message') {
+        const messageId = String(req.body?.messageId || '').trim();
+        if (messageId) {
+          const msgSnap = await db.collection('patient_messages').doc(messageId).get();
+          if (msgSnap.exists) {
+            patientMessage = { id: msgSnap.id, ...msgSnap.data() };
+          }
+        }
+      }
+      if (!aptSnap.exists && !feedback && !patientMessage) {
         return res.status(404).json({ error: 'Appointment not found.' });
       }
-      const apt = { id: aptSnap.id, ...aptSnap.data() };
-      const payload = buildRolePushPayload(role, eventType, apt);
+      const apt = aptSnap.exists ? { id: aptSnap.id, ...aptSnap.data() } : { id: bookingId };
+      const payload = buildRolePushPayload(role, eventType, apt, feedback, patientMessage);
       if (!payload) {
         return res.status(200).json({ ok: true, skipped: true, reason: 'event_not_for_role' });
       }

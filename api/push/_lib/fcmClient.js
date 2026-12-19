@@ -104,8 +104,8 @@ export function buildPatientPushPayload(eventType, apt = {}) {
 /**
  * Build staff (doctor or attendance) push notification copy matching notificationTemplates.js.
  */
-export function buildRolePushPayload(role, eventType, apt = {}) {
-  const id = String(apt.id || '').trim();
+export function buildRolePushPayload(role, eventType, apt = {}, feedback = null, patientMessage = null) {
+  const id = String(apt.id || feedback?.appointmentId || feedback?.id || patientMessage?.appointmentId || '').trim();
   if (!id) return null;
 
   const patientName = String(apt.patientName || 'Patient').trim();
@@ -118,6 +118,16 @@ export function buildRolePushPayload(role, eventType, apt = {}) {
   const doctorUrl = `/doctor/patients/${apt.patientPhone || id}/c/${id}`;
 
   if (role === 'doctor') {
+    const rating = Number(feedback?.rating || 0);
+    const reviewerName = String(feedback?.name || feedback?.patientName || patientName || 'Anonymous Patient').trim();
+    const rawReview = String(feedback?.review || feedback?.feedback || '').trim();
+    const shortReview = rawReview.length > 140 ? `${rawReview.slice(0, 137)}...` : rawReview;
+    const condition = String(feedback?.condition || feedback?.treatmentFor || '').trim();
+    const starLabel = rating > 0 ? `${rating}/5★` : 'New';
+    const feedbackBody = shortReview
+      ? `"${shortReview}"${condition ? ` • ${condition}` : ''}`
+      : `Submitted a ${starLabel} rating${condition ? ` for ${condition}` : ''}.`;
+
     const doctorTemplates = {
       booking_created: {
         title: `Appointment #${id} — ${patientName}`,
@@ -137,7 +147,33 @@ export function buildRolePushPayload(role, eventType, apt = {}) {
         actions: [
           { action: 'open', title: 'Start Consult' }
         ]
-      }
+      },
+      feedback_submitted: {
+        title: `New Review (${starLabel}) — ${reviewerName} (#${id})`,
+        body: feedbackBody,
+        url: doctorUrl,
+        tag: `bhh-feedback-${id}-doctor`,
+        actions: [
+          { action: 'open', title: 'View Review' }
+        ]
+      },
+      patient_message: (() => {
+        const senderName = String(patientMessage?.patientName || patientName || 'Patient').trim();
+        const rawMsg = String(patientMessage?.message || patientMessage?.text || '').trim();
+        const shortMsg = rawMsg.length > 140 ? `${rawMsg.slice(0, 137)}...` : rawMsg;
+        const feeling = String(patientMessage?.feelingStatus || '').replace(/_/g, ' ').trim();
+        const bodyParts = [feeling ? `Status: ${feeling}` : '', shortMsg ? `"${shortMsg}"` : ''].filter(Boolean);
+        return {
+          title: `New Patient Message — ${senderName} (#${id})`,
+          body: bodyParts.join(' • ') || 'Patient sent a message regarding their visit.',
+          url: doctorUrl,
+          tag: `bhh-message-${patientMessage?.id || id}-doctor`,
+          actions: [
+            { action: 'open', title: 'View Message' },
+            { action: 'call_patient', title: 'Call Patient' }
+          ]
+        };
+      })()
     };
     return doctorTemplates[eventType] || null;
   }

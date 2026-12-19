@@ -20,7 +20,9 @@ function createMockDb(initial = {}) {
   const store = {
     appointments: { ...(initial.appointments || {}) },
     patient_push_subscriptions: { ...(initial.patient_push_subscriptions || {}) },
-    staff_push_subscriptions: { ...(initial.staff_push_subscriptions || {}) }
+    staff_push_subscriptions: { ...(initial.staff_push_subscriptions || {}) },
+    patient_feedbacks: { ...(initial.patient_feedbacks || {}) },
+    patient_messages: { ...(initial.patient_messages || {}) }
   };
 
   return {
@@ -258,4 +260,89 @@ test('push/send fans out FCM notifications to doctor and attendance subscribers'
   assert.equal(attRes.body.sent, 1);
   assert.equal(attRes.body.skipped, 1);
   assert.equal(db.store.staff_push_subscriptions['att-stale'], undefined);
+});
+
+test('push/send notifies doctor via FCM when patient submits feedback', async () => {
+  const db = createMockDb({
+    appointments: {
+      'BHH-2026-00030': { id: 'BHH-2026-00030', patientName: 'Riya Sen', patientPhone: '9871229599' }
+    },
+    patient_feedbacks: {
+      'BHH-2026-00030': {
+        appointmentId: 'BHH-2026-00030',
+        name: 'Riya Sen',
+        rating: 5,
+        condition: 'Allergy',
+        review: 'Very calm and attentive doctor!'
+      }
+    },
+    staff_push_subscriptions: {
+      'doc-1': { role: 'doctor', fcmToken: 'doc-token-fb' }
+    }
+  });
+
+  let captured = null;
+  const messaging = {
+    async send(msg) {
+      captured = msg;
+      return 'ok-fb-1';
+    }
+  };
+
+  const res = createMockRes();
+  await handlePushSend(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00030', eventType: 'feedback_submitted', role: 'doctor' } },
+    res,
+    { db, messaging }
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.sent, 1);
+  assert.equal(captured.webpush.notification.title, 'New Review (5/5★) — Riya Sen (#BHH-2026-00030)');
+  assert.match(captured.webpush.notification.body, /Very calm and attentive doctor!/);
+});
+
+test('push/send notifies doctor via FCM when patient sends a message', async () => {
+  const db = createMockDb({
+    appointments: {
+      'BHH-2026-00040': { id: 'BHH-2026-00040', patientName: 'Amit Roy', patientPhone: '9871229599' }
+    },
+    patient_messages: {
+      'msg-1': {
+        id: 'msg-1',
+        appointmentId: 'BHH-2026-00040',
+        patientName: 'Amit Roy',
+        feelingStatus: 'feeling_better',
+        message: 'Thank you doctor, the fever is gone today.'
+      }
+    },
+    staff_push_subscriptions: {
+      'doc-1': { role: 'doctor', fcmToken: 'doc-token-msg' }
+    }
+  });
+
+  let captured = null;
+  const messaging = {
+    async send(msg) {
+      captured = msg;
+      return 'ok-msg-1';
+    }
+  };
+
+  const res = createMockRes();
+  await handlePushSend(
+    {
+      method: 'POST',
+      headers: {},
+      body: { bookingId: 'BHH-2026-00040', eventType: 'patient_message', role: 'doctor', messageId: 'msg-1' }
+    },
+    res,
+    { db, messaging }
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.sent, 1);
+  assert.equal(captured.webpush.notification.title, 'New Patient Message — Amit Roy (#BHH-2026-00040)');
+  assert.match(captured.webpush.notification.body, /feeling better/i);
+  assert.match(captured.webpush.notification.body, /fever is gone/);
 });
