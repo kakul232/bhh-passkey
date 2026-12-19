@@ -123,55 +123,74 @@ export function buildRolePushPayload(role, eventType, apt = {}) {
         title: `Appointment #${id} — ${patientName}`,
         body: healthIssue ? `${headerLine}\nHealth Issue: ${healthIssue}` : headerLine,
         url: doctorUrl,
-        tag: `bhh-booking-${id}-doctor`
+        tag: `bhh-booking-${id}-doctor`,
+        actions: [
+          { action: 'open', title: 'Open Case' },
+          { action: 'call_patient', title: 'Call Patient' }
+        ]
       },
       next_patient: {
         title: `Next Patient #1: ${patientName} (#${id})`,
         body: `${visitType ? `${visitType} • ` : ''}Waiting at #1 in queue.`,
         url: doctorUrl,
-        tag: `bhh-next-${id}-doctor`
+        tag: `bhh-next-${id}-doctor`,
+        actions: [
+          { action: 'open', title: 'Start Consult' }
+        ]
       }
     };
     return doctorTemplates[eventType] || null;
   }
 
   if (role === 'attendance') {
+    const attendanceQueueActions = [
+      { action: 'open', title: 'Open Queue' },
+      { action: 'call_patient', title: 'Call Patient' }
+    ];
     const attendanceTemplates = {
       booking_created: {
         title: `New Booking #${id} — ${patientName}`,
         body: `${headerLine}. Ready for reception check-in on arrival.`,
         url: '/attendance',
-        tag: `bhh-booking-${id}-attendance`
+        tag: `bhh-booking-${id}-attendance`,
+        actions: attendanceQueueActions
       },
       slot_released: {
         title: `Slot Released: #${id} (${patientName})`,
         body: `The ${timeSlot || 'scheduled'} slot is now open for other patients. Consultation remains active for today.`,
         url: '/attendance',
-        tag: `bhh-slot-released-${id}-attendance`
+        tag: `bhh-slot-released-${id}-attendance`,
+        actions: attendanceQueueActions
       },
       ask_to_ready: {
         title: `Ask to Be Ready: ${patientName} (#${id})`,
         body: `${patientName} is #2 in the waiting line. Please ask them to get ready.`,
         url: '/attendance',
-        tag: `bhh-ready-${id}-attendance`
+        tag: `bhh-ready-${id}-attendance`,
+        actions: attendanceQueueActions
       },
       delayed_walkin: {
         title: `Priority Walk-in: ${patientName} (#${id})`,
         body: `The ${timeSlot || 'scheduled'} slot was opened for other patients. Patient remains active today as Priority Walk-in.`,
         url: '/attendance',
-        tag: `bhh-delayed-${id}-attendance`
+        tag: `bhh-delayed-${id}-attendance`,
+        actions: attendanceQueueActions
       },
       next_patient: {
         title: `Next Patient #1: ${patientName} (#${id})`,
         body: `Please guide ${patientName} to Dr. Deep Jyoti Barman's consultation room.`,
         url: '/attendance',
-        tag: `bhh-next-${id}-attendance`
+        tag: `bhh-next-${id}-attendance`,
+        actions: attendanceQueueActions
       },
       completed: {
         title: `Consultation Completed: ${patientName} (#${id})`,
         body: `Visit #${id} is complete. Ready for medicine dispatch or follow-up scheduling.`,
         url: '/attendance',
-        tag: `bhh-completed-${id}-attendance`
+        tag: `bhh-completed-${id}-attendance`,
+        actions: [
+          { action: 'open', title: 'Open Attendance' }
+        ]
       }
     };
     return attendanceTemplates[eventType] || null;
@@ -205,6 +224,7 @@ export async function sendFcmPatientPush({ messaging, fcmToken, payload, apt = {
       url: String(payload.url || '/portal'),
       appointmentId: String(apt.id || ''),
       patientName: String(apt.patientName || ''),
+      patientPhone: String(apt.patientPhone || ''),
       helplinePhone: DEFAULT_HELPLINE_PHONE,
       whatsappPhone: DEFAULT_HELPLINE_PHONE,
       actions: JSON.stringify(actions)
@@ -223,6 +243,7 @@ export async function sendFcmPatientPush({ messaging, fcmToken, payload, apt = {
           url: String(payload.url || '/portal'),
           appointmentId: String(apt.id || ''),
           patientName: String(apt.patientName || ''),
+          patientPhone: String(apt.patientPhone || ''),
           helplinePhone: DEFAULT_HELPLINE_PHONE,
           whatsappPhone: DEFAULT_HELPLINE_PHONE
         }
