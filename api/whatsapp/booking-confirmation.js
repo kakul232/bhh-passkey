@@ -57,7 +57,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildBookingConfirmationComponents(apt, clinicSettings);
+    const components = buildBookingConfirmationComponents(apt, clinicSettings, templateName);
 
     const results = [];
     for (const languageCode of languageCodes) {

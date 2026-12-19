@@ -66,7 +66,7 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildFeedbackComponents(apt, rxShareToken);
+    const components = buildFeedbackComponents(apt, rxShareToken, templateName);
 
     const results = [];
     for (const languageCode of languageCodes) {

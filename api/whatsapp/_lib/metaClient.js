@@ -38,7 +38,11 @@ export function resolveTemplateTarget(type, clinicSettings = {}, patientPreferre
     ? (process.env.WHATSAPP_FEEDBACK_TEMPLATE || 'bhh_visit_feedback').trim()
     : (process.env.WHATSAPP_BOOKING_TEMPLATE || 'bhh_booking_confirmation').trim();
 
-  const enCode = (process.env.WHATSAPP_LANG_EN || 'en').trim();
+  const isV2Template =
+    templateName === 'bhh_booking_confirmation_2' ||
+    templateName === 'bhh_visit_feedback_2';
+  const defaultEnLang = isV2Template ? 'en_US' : 'en';
+  const enCode = (process.env.WHATSAPP_LANG_EN || defaultEnLang).trim();
   const asCode = (process.env.WHATSAPP_LANG_AS || 'as').trim();
 
   const rawPref = String(patientPreferredLang || '').trim().toLowerCase();
@@ -73,7 +77,27 @@ export function formatVisitType(apt = {}) {
 /**
  * Build Meta template components for booking confirmation.
  */
-export function buildBookingConfirmationComponents(apt, clinicSettings = {}) {
+export function buildBookingConfirmationComponents(apt, clinicSettings = {}, templateName = '') {
+  const resolvedTemplate = String(templateName || process.env.WHATSAPP_BOOKING_TEMPLATE || '').trim();
+  if (resolvedTemplate === 'bhh_booking_confirmation_2') {
+    const dateAndTime = [apt.date, apt.timeSlot]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean)
+      .join(' at ');
+
+    return [
+      {
+        type: 'body',
+        parameters: [
+          { type: 'text', text: String(apt.patientName || 'Patient').trim() },
+          { type: 'text', text: dateAndTime || 'Scheduled Slot' },
+          { type: 'text', text: formatVisitType(apt) },
+          { type: 'text', text: String(apt.id || '').trim() }
+        ]
+      }
+    ];
+  }
+
   const address = String(clinicSettings?.address || DEFAULT_CLINIC_ADDRESS).trim();
   return [
     {
@@ -93,10 +117,34 @@ export function buildBookingConfirmationComponents(apt, clinicSettings = {}) {
 /**
  * Build Meta template components for post-visit feedback & follow-up link.
  */
-export function buildFeedbackComponents(apt, rxShareToken) {
+export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
   const doctorName = String(apt.doctorName || DEFAULT_DOCTOR_NAME).trim();
   const bookingId = String(apt.id || '').trim();
   const urlSuffix = `f/${encodeURIComponent(bookingId)}?t=${encodeURIComponent(rxShareToken)}`;
+  const resolvedTemplate = String(templateName || process.env.WHATSAPP_FEEDBACK_TEMPLATE || '').trim();
+
+  if (resolvedTemplate === 'bhh_visit_feedback_2') {
+    const feedbackButtonParam = `${encodeURIComponent(bookingId)}^${encodeURIComponent(rxShareToken)}`;
+    return [
+      {
+        type: 'body',
+        parameters: [
+          { type: 'text', text: String(apt.patientName || 'Patient').trim() },
+          { type: 'text', text: formatVisitType(apt) },
+          { type: 'text', text: String(apt.date || 'your recent visit').trim() },
+          { type: 'text', text: '2' }
+        ]
+      },
+      {
+        type: 'button',
+        sub_type: 'url',
+        index: '0',
+        parameters: [
+          { type: 'text', text: feedbackButtonParam }
+        ]
+      }
+    ];
+  }
 
   return [
     {

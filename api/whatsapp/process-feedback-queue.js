@@ -82,7 +82,7 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
         clinicSettings,
         apt.preferredLang
       );
-      const components = buildFeedbackComponents(apt, rxShareToken);
+      const components = buildFeedbackComponents(apt, rxShareToken, templateName);
 
       let primaryMessageId = null;
       let anySuccess = false;
