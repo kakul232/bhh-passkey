@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handlePushSend } from '../api/push/send.js';
-import { handleProcessReminders } from '../api/push/process-reminders.js';
+import { handlePushSend } from '../api/push/_lib/sendHandler.js';
+import { handleProcessReminders } from '../api/push/_lib/processRemindersHandler.js';
 import { parseSlotIstMs } from '../api/push/_lib/fcmClient.js';
 
 function createMockRes() {

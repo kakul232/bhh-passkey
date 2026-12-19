@@ -1,10 +1,10 @@
-import { getAdminDb, getAdminMessaging, handleCors, sendError } from '../_lib/passkeyServer.js';
-import { isValidBookingId } from '../whatsapp/_lib/metaClient.js';
+import { getAdminDb, getAdminMessaging, handleCors, sendError } from '../../_lib/passkeyServer.js';
+import { isValidBookingId } from '../../whatsapp/_lib/metaClient.js';
 import {
   buildPatientPushPayload,
   buildRolePushPayload,
   sendFcmPatientPush
-} from './_lib/fcmClient.js';
+} from './fcmClient.js';
 
 const ALLOWED_EVENTS = new Set([
   'booking_created',

@@ -1,10 +1,10 @@
-import { getAdminDb, getAdminMessaging, sendError } from '../_lib/passkeyServer.js';
+import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServer.js';
 import {
   buildPatientPushPayload,
   getTodayIstDate,
   parseSlotIstMs,
   sendFcmPatientPush
-} from './_lib/fcmClient.js';
+} from './fcmClient.js';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
