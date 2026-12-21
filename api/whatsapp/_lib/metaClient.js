@@ -80,6 +80,11 @@ export function formatVisitType(apt = {}) {
 export function buildBookingConfirmationComponents(apt, clinicSettings = {}, templateName = '') {
   const resolvedTemplate = String(templateName || process.env.WHATSAPP_BOOKING_TEMPLATE || '').trim();
   if (resolvedTemplate === 'bhh_booking_confirmation_2') {
+    const bookingId = String(apt.id || '').trim();
+    const phone10 = normalizeWhatsAppPhone(apt.patientPhone).slice(-10);
+    const passButtonParam = phone10.length === 10
+      ? `${encodeURIComponent(bookingId)}/${encodeURIComponent(phone10)}`
+      : encodeURIComponent(bookingId);
     const dateAndTime = [apt.date, apt.timeSlot]
       .map((v) => String(v || '').trim())
       .filter(Boolean)
@@ -92,7 +97,15 @@ export function buildBookingConfirmationComponents(apt, clinicSettings = {}, tem
           { type: 'text', text: String(apt.patientName || 'Patient').trim() },
           { type: 'text', text: dateAndTime || 'Scheduled Slot' },
           { type: 'text', text: formatVisitType(apt) },
-          { type: 'text', text: String(apt.id || '').trim() }
+          { type: 'text', text: bookingId }
+        ]
+      },
+      {
+        type: 'button',
+        sub_type: 'url',
+        index: '0',
+        parameters: [
+          { type: 'text', text: passButtonParam }
         ]
       }
     ];
@@ -125,14 +138,17 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
 
   if (resolvedTemplate === 'bhh_visit_feedback_2') {
     const feedbackButtonParam = `${encodeURIComponent(bookingId)}^${encodeURIComponent(rxShareToken)}`;
+    const visitDateTime = [apt.date, apt.timeSlot]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean)
+      .join(' at ');
     return [
       {
         type: 'body',
         parameters: [
           { type: 'text', text: String(apt.patientName || 'Patient').trim() },
-          { type: 'text', text: formatVisitType(apt) },
-          { type: 'text', text: String(apt.date || 'your recent visit').trim() },
-          { type: 'text', text: '2' }
+          { type: 'text', text: bookingId },
+          { type: 'text', text: visitDateTime || 'your recent visit' }
         ]
       },
       {

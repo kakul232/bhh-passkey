@@ -230,6 +230,7 @@ test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en
       capturedBody.template.components[0].parameters.map((p) => p.text),
       ['Test Patient', '2026-12-20 at 10:00 AM', 'In-Clinic', 'BHH-2026-00099']
     );
+    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00099/9871229599');
   } finally {
     if (prevTemplate === undefined) delete process.env.WHATSAPP_BOOKING_TEMPLATE;
     else process.env.WHATSAPP_BOOKING_TEMPLATE = prevTemplate;
@@ -313,7 +314,7 @@ test('feedback-request defers when delayed mode is active and sends in immediate
   assert.ok(db.store.appointments['BHH-2026-00003'].rxShareToken.length >= 12);
 });
 
-test('feedback-request supports 4-parameter bhh_visit_feedback_2 in en_US', async () => {
+test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', async () => {
   const prevTemplate = process.env.WHATSAPP_FEEDBACK_TEMPLATE;
   const prevLang = process.env.WHATSAPP_LANG_EN;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
@@ -330,6 +331,7 @@ test('feedback-request supports 4-parameter bhh_visit_feedback_2 in en_US', asyn
           patientName: 'Test Patient',
           patientPhone: '9871229599',
           date: '2026-12-20',
+          timeSlot: '10:30 AM',
           type: 'In-Clinic',
           status: 'Completed',
           rxShareToken: 'AbCdEf123456'
@@ -362,7 +364,7 @@ test('feedback-request supports 4-parameter bhh_visit_feedback_2 in en_US', asyn
     assert.equal(capturedBody.template.language.code, 'en_US');
     assert.deepEqual(
       capturedBody.template.components[0].parameters.map((p) => p.text),
-      ['Test Patient', 'In-Clinic', '2026-12-20', '2']
+      ['Test Patient', 'BHH-2026-00105', '2026-12-20 at 10:30 AM']
     );
     assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00105^AbCdEf123456');
   } finally {
