@@ -74,7 +74,8 @@ export function formatVisitType(apt = {}) {
 /**
  * Build Meta template components for booking confirmation.
  */
-export function buildBookingConfirmationComponents(apt) {
+export function buildBookingConfirmationComponents(apt, _clinicSettings = {}, templateName = '') {
+  const resolvedTemplate = String(templateName || process.env.WHATSAPP_BOOKING_TEMPLATE || '').trim();
   const bookingId = String(apt.id || '').trim();
   const phone10 = normalizeWhatsAppPhone(apt.patientPhone).slice(-10);
   const passButtonParam = phone10.length === 10
@@ -85,7 +86,23 @@ export function buildBookingConfirmationComponents(apt) {
     .filter(Boolean)
     .join(' at ');
 
+  const headerImageUrl = (
+    process.env.WHATSAPP_HEADER_IMAGE_URL ||
+    'https://barmanhomoeohall.in/logo/logo-light.png'
+  ).trim();
+
   return [
+    ...(resolvedTemplate === 'appointment_confirmation_1'
+      ? [{
+          type: 'header',
+          parameters: [
+            {
+              type: 'image',
+              image: { link: headerImageUrl }
+            }
+          ]
+        }]
+      : []),
     {
       type: 'body',
       parameters: [
@@ -109,14 +126,31 @@ export function buildBookingConfirmationComponents(apt) {
 /**
  * Build Meta template components for post-visit feedback & follow-up link.
  */
-export function buildFeedbackComponents(apt, rxShareToken) {
+export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
+  const resolvedTemplate = String(templateName || process.env.WHATSAPP_FEEDBACK_TEMPLATE || '').trim();
   const bookingId = String(apt.id || '').trim();
   const feedbackButtonParam = `${encodeURIComponent(bookingId)}^${encodeURIComponent(rxShareToken)}`;
   const visitDateTime = [apt.date, apt.timeSlot]
     .map((v) => String(v || '').trim())
     .filter(Boolean)
     .join(' at ');
+  const headerImageUrl = (
+    process.env.WHATSAPP_HEADER_IMAGE_URL ||
+    'https://barmanhomoeohall.in/logo/logo-light.png'
+  ).trim();
+
   return [
+    ...(resolvedTemplate === 'feedback_survey_1'
+      ? [{
+          type: 'header',
+          parameters: [
+            {
+              type: 'image',
+              image: { link: headerImageUrl }
+            }
+          ]
+        }]
+      : []),
     {
       type: 'body',
       parameters: [

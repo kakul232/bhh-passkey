@@ -287,11 +287,14 @@ test('booking-confirmation supports appointment_confirmation_1 in en_US', async 
     assert.equal(res.body.ok, true);
     assert.equal(capturedBody.template.name, 'appointment_confirmation_1');
     assert.equal(capturedBody.template.language.code, 'en_US');
+    assert.equal(capturedBody.template.components[0].type, 'header');
+    assert.equal(capturedBody.template.components[0].parameters[0].type, 'image');
+    assert.match(capturedBody.template.components[0].parameters[0].image.link, /^https:\/\//);
     assert.deepEqual(
-      capturedBody.template.components[0].parameters.map((p) => p.text),
+      capturedBody.template.components[1].parameters.map((p) => p.text),
       ['Test Patient', '2026-12-22 at 10:00 AM', 'In-Clinic', 'BHH-2026-00110']
     );
-    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00110/9871229599');
+    assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00110/9871229599');
   } finally {
     if (prevTemplate === undefined) delete process.env.WHATSAPP_BOOKING_TEMPLATE;
     else process.env.WHATSAPP_BOOKING_TEMPLATE = prevTemplate;
@@ -485,11 +488,14 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
     assert.equal(res.body.ok, true);
     assert.equal(capturedBody.template.name, 'feedback_survey_1');
     assert.equal(capturedBody.template.language.code, 'en_US');
+    assert.equal(capturedBody.template.components[0].type, 'header');
+    assert.equal(capturedBody.template.components[0].parameters[0].type, 'image');
+    assert.match(capturedBody.template.components[0].parameters[0].image.link, /^https:\/\//);
     assert.deepEqual(
-      capturedBody.template.components[0].parameters.map((p) => p.text),
+      capturedBody.template.components[1].parameters.map((p) => p.text),
       ['Test Patient', 'BHH-2026-00111', '2026-12-22 at 10:30 AM']
     );
-    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
+    assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
   } finally {
     if (prevTemplate === undefined) delete process.env.WHATSAPP_FEEDBACK_TEMPLATE;
     else process.env.WHATSAPP_FEEDBACK_TEMPLATE = prevTemplate;
