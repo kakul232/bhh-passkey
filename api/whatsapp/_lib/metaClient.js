@@ -237,6 +237,7 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
  */
 export function buildOtpComponents(otp, options = {}) {
   const code = String(otp || '').trim();
+  const purpose = String(options.purpose || 'Login').trim();
   const hasCopyButton = options.hasCopyButton !== undefined
     ? Boolean(options.hasCopyButton)
     : String(process.env.WHATSAPP_OTP_HAS_COPY_BUTTON ?? 'true').trim().toLowerCase() !== 'false';
@@ -245,7 +246,8 @@ export function buildOtpComponents(otp, options = {}) {
     {
       type: 'body',
       parameters: [
-        { type: 'text', text: code }
+        { type: 'text', text: code },
+        { type: 'text', text: purpose }
       ]
     }
   ];
