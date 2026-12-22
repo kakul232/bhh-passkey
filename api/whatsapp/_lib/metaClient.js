@@ -77,6 +77,13 @@ export function resolveTemplateTargets(type, clinicSettings = {}, patientPreferr
     throw new Error(`No WhatsApp template configured in WHATSAPP_TEMPLATES for type "${targetType}".`);
   }
 
+  // Respect explicit doctor-selected template override from Doctor Config
+  const selectedTemplate = String(clinicSettings?.whatsappSelectedTemplates?.[targetType] || '').trim();
+  if (selectedTemplate && selectedTemplate !== 'auto') {
+    const matchedOverride = entries.filter((e) => e.templateName === selectedTemplate);
+    if (matchedOverride.length > 0) return matchedOverride;
+  }
+
   const rawPref = String(patientPreferredLang || '').trim().toLowerCase();
   const clinicDefault = String(clinicSettings?.whatsappDefaultLang || 'en').trim().toLowerCase();
 

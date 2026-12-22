@@ -5,6 +5,7 @@ import {
   isValidBookingId,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
+  parseWhatsAppTemplates,
   resolveTemplateTargets,
   sendTemplateMessage,
   writeWhatsAppLog
@@ -15,6 +16,14 @@ import {
  */
 export async function handleBookingConfirmation(req, res, deps = {}) {
   if (handleCors(req, res)) return;
+  if (req.method === 'GET') {
+    try {
+      const templates = parseWhatsAppTemplates();
+      return res.status(200).json({ ok: true, templates });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Templates not configured.' });
+    }
+  }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
