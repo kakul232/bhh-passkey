@@ -77,19 +77,19 @@ export function resolveTemplateTargets(type, clinicSettings = {}, patientPreferr
     throw new Error(`No WhatsApp template configured in WHATSAPP_TEMPLATES for type "${targetType}".`);
   }
 
-  // Respect explicit doctor-selected template override from Doctor Config
+  // Respect explicit doctor-selected template override from Doctor Config (strictly 1 template)
   const selectedTemplate = String(clinicSettings?.whatsappSelectedTemplates?.[targetType] || '').trim();
   if (selectedTemplate && selectedTemplate !== 'auto') {
-    const matchedOverride = entries.filter((e) => e.templateName === selectedTemplate);
-    if (matchedOverride.length > 0) return matchedOverride;
+    const matchedOverride = entries.find((e) => e.templateName === selectedTemplate);
+    if (matchedOverride) return [matchedOverride];
   }
 
   const rawPref = String(patientPreferredLang || '').trim().toLowerCase();
   const clinicDefault = String(clinicSettings?.whatsappDefaultLang || 'en').trim().toLowerCase();
 
   if (rawPref) {
-    const matched = entries.filter((e) => matchesLangFamily(e.languageCode, rawPref));
-    if (matched.length > 0) return matched;
+    const matched = entries.find((e) => matchesLangFamily(e.languageCode, rawPref));
+    if (matched) return [matched];
   }
 
   if (clinicDefault === 'bilingual') {
@@ -97,8 +97,8 @@ export function resolveTemplateTargets(type, clinicSettings = {}, patientPreferr
   }
 
   if (clinicDefault) {
-    const matched = entries.filter((e) => matchesLangFamily(e.languageCode, clinicDefault));
-    if (matched.length > 0) return matched;
+    const matched = entries.find((e) => matchesLangFamily(e.languageCode, clinicDefault));
+    if (matched) return [matched];
   }
 
   return [entries[0]];
@@ -226,6 +226,52 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
       index: '0',
       parameters: [
         { type: 'text', text: feedbackButtonParam }
+      ]
+    }
+  ];
+}
+
+/**
+ * Build Meta template components for daily follow-up reminder (`bhh_followup_as`).
+ * URL button opens /booking pre-selected as Follow-up with previous Booking ID (no token/PHI in URL).
+ */
+export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr) {
+  const bookingId = String(apt.id || '').trim();
+  const urlSuffix = `?type=followup&caseId=${encodeURIComponent(bookingId)}`;
+
+  const headerImageUrl = (
+    process.env.WHATSAPP_FOLLOWUP_HEADER_IMAGE_URL ||
+    'https://barmanhomoeohall.in/whatsapp/followup-reminder.jpg'
+  ).trim();
+  const includeHeaderImage = String(process.env.WHATSAPP_FOLLOWUP_HAS_HEADER_IMAGE ?? 'true').trim().toLowerCase() !== 'false';
+
+  return [
+    ...(includeHeaderImage
+      ? [{
+          type: 'header',
+          parameters: [
+            {
+              type: 'image',
+              image: { link: headerImageUrl }
+            }
+          ]
+        }]
+      : []),
+    {
+      type: 'body',
+      parameters: [
+        { type: 'text', text: String(apt.patientName || 'Patient').trim() },
+        { type: 'text', text: String(statusLabel || '').trim() },
+        { type: 'text', text: String(targetDateStr || '').trim() },
+        { type: 'text', text: bookingId }
+      ]
+    },
+    {
+      type: 'button',
+      sub_type: 'url',
+      index: '0',
+      parameters: [
+        { type: 'text', text: urlSuffix }
       ]
     }
   ];
@@ -423,8 +469,14 @@ export async function writeWhatsAppLog(db, entry) {
 
 /**
  * Read clinic_config/settings safely with empty object fallback.
+ * Unwraps nested `data.clinicSettings` saved by the frontend store while preserving top-level keys.
  */
 export async function getClinicSettings(db) {
   const snap = await db.collection('clinic_config').doc('settings').get();
-  return snap.exists ? (snap.data() || {}) : {};
+  if (!snap.exists) return {};
+  const data = snap.data() || {};
+  const nested = data.clinicSettings && typeof data.clinicSettings === 'object'
+    ? data.clinicSettings
+    : {};
+  return { ...data, ...nested };
 }

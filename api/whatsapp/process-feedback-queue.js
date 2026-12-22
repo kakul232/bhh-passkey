@@ -10,6 +10,7 @@ import {
   sendTemplateMessage,
   writeWhatsAppLog
 } from './_lib/metaClient.js';
+import { handleProcessFollowupReminders } from './_lib/followupRemindersHandler.js';
 
 function isAuthorizedCron(req) {
   const secret = (process.env.WHATSAPP_CRON_SECRET || process.env.CRON_SECRET || '').trim();
@@ -33,6 +34,11 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
 
   if (!isAuthorizedCron(req)) {
     return res.status(401).json({ error: 'Unauthorized cron request.' });
+  }
+
+  const job = String(req.body?.job || req.query?.job || '').trim().toLowerCase();
+  if (job === 'followup') {
+    return handleProcessFollowupReminders(req, res, deps);
   }
 
   try {

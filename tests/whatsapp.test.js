@@ -242,6 +242,180 @@ test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en
   }
 });
 
+test('process-followup-reminders triggers for +1, 0, -1, -7 days, skips rebooked/opt-out/duplicates', async () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_CRON_SECRET = 'cron-secret-test';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'followup', template: 'bhh_followup_as', lang: 'en' }
+  ]);
+
+  const fixedNow = new Date('2026-12-22T04:30:00.000Z'); // 10:00 AM IST
+  const appointments = {
+    'BHH-FU-TOM': {
+      id: 'BHH-FU-TOM',
+      patientName: 'Tomorrow Patient',
+      patientPhone: '9000000001',
+      date: '2026-12-16',
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-FU-TOD': {
+      id: 'BHH-FU-TOD',
+      patientName: 'Today Patient',
+      patientPhone: '9000000002',
+      date: '2026-12-15',
+      status: 'Completed',
+      prescription: { followUp: { val: 1, unit: 'weeks', enabled: true } }
+    },
+    'BHH-FU-OV1': {
+      id: 'BHH-FU-OV1',
+      patientName: 'Overdue 1d Patient',
+      patientPhone: '9000000003',
+      date: '2026-12-14',
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-FU-OV7': {
+      id: 'BHH-FU-OV7',
+      patientName: 'Overdue 7d Patient',
+      patientPhone: '9000000004',
+      date: '2026-12-08',
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-FU-SKIP-DAY': {
+      id: 'BHH-FU-SKIP-DAY',
+      patientName: 'Later Patient',
+      patientPhone: '9000000005',
+      date: '2026-12-18',
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-FU-REBOOK-OLD': {
+      id: 'BHH-FU-REBOOK-OLD',
+      patientName: 'Rebooked Patient',
+      patientPhone: '9000000006',
+      date: '2026-12-15',
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-FU-REBOOK-NEW': {
+      id: 'BHH-FU-REBOOK-NEW',
+      patientName: 'Rebooked Patient',
+      patientPhone: '9000000006',
+      date: '2026-12-23',
+      status: 'Confirmed'
+    },
+    'BHH-FU-OPTOUT': {
+      id: 'BHH-FU-OPTOUT',
+      patientName: 'Optout Patient',
+      patientPhone: '9000000007',
+      date: '2026-12-15',
+      status: 'Completed',
+      whatsappOptIn: false,
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    }
+  };
+
+  const baseDb = createMockDb({
+    clinic_config: { settings: { whatsappAutoFollowupEnabled: true } },
+    appointments
+  });
+
+  const origCollection = baseDb.collection.bind(baseDb);
+  baseDb.collection = (name) => {
+    const col = origCollection(name);
+    if (name === 'appointments') {
+      col.get = async () => ({
+        docs: Object.entries(baseDb.store.appointments).map(([id, data]) => ({
+          id,
+          data: () => data,
+          ref: {
+            async update(patch) {
+              const target = baseDb.store.appointments[id];
+              for (const [k, v] of Object.entries(patch)) {
+                if (k.startsWith('whatsappFollowupRemindersSent.')) {
+                  const key = k.split('.')[1];
+                  target.whatsappFollowupRemindersSent = {
+                    ...(target.whatsappFollowupRemindersSent || {}),
+                    [key]: v
+                  };
+                } else {
+                  target[k] = v;
+                }
+              }
+            }
+          }
+        }))
+      });
+    }
+    return col;
+  };
+
+  const sentPayloads = [];
+  const fetchImpl = async (_url, opts) => {
+    sentPayloads.push(JSON.parse(opts.body));
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { messages: [{ id: `wamid.fu.${sentPayloads.length}` }] };
+      }
+    };
+  };
+
+  try {
+    const res1 = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-secret-test' },
+        body: { job: 'followup' }
+      },
+      res1,
+      { db: baseDb, fetchImpl, now: fixedNow }
+    );
+
+    assert.equal(res1.statusCode, 200);
+    assert.equal(res1.body.ok, true);
+    assert.equal(res1.body.job, 'followup');
+    assert.equal(res1.body.sent, 4);
+    assert.equal(sentPayloads.length, 4);
+    for (const payload of sentPayloads) {
+      assert.equal(payload.template.components[0].type, 'header');
+      assert.equal(
+        payload.template.components[0].parameters[0].image.link,
+        'https://barmanhomoeohall.in/whatsapp/followup-reminder.jpg'
+      );
+      const btnParam = payload.template.components[2].parameters[0].text;
+      assert.match(btnParam, /^\?type=followup&caseId=BHH-FU-/);
+      assert.equal(btnParam.includes('&t='), false);
+    }
+
+    const res2 = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-secret-test' },
+        body: { job: 'followup' }
+      },
+      res2,
+      { db: baseDb, fetchImpl, now: fixedNow }
+    );
+    assert.equal(res2.statusCode, 200);
+    assert.equal(res2.body.sent, 0);
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
+  }
+});
+
+
 test('booking-confirmation supports appointment_confirmation_1 in en_US', async () => {
   const prevTemplates = process.env.WHATSAPP_TEMPLATES;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
@@ -302,6 +476,8 @@ test('booking-confirmation supports appointment_confirmation_1 in en_US', async 
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
 });
+
+
 
 test('booking-confirmation respects whatsappOptIn: false', async () => {
   const db = createMockDb({
@@ -440,6 +616,8 @@ test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', asyn
   }
 });
 
+
+
 test('feedback-request supports feedback_survey_1 in en_US', async () => {
   const prevTemplates = process.env.WHATSAPP_TEMPLATES;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
@@ -499,6 +677,8 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
 });
+
+
 
 test('process-feedback-queue only sends for appointments past delayMinutes', async () => {
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
@@ -606,3 +786,65 @@ test('webhook verifies Meta hub challenge and logs delivery statuses', async () 
   assert.equal(db.store.whatsapp_logs.length, 1);
   assert.equal(db.store.whatsapp_logs[0].status, 'delivered');
 });
+
+test('booking-confirmation honors nested clinicSettings.whatsappSelectedTemplates and sends only 1 template even when multiple share en/en_US', async () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'booking', template: 'appointment_confirmation_1', lang: 'en_US' },
+    { type: 'booking', template: 'bhh_confirmation_as', lang: 'en' }
+  ]);
+
+  try {
+    const db = createMockDb({
+      clinic_config: {
+        settings: {
+          clinicSettings: {
+            whatsappAutoBookingEnabled: true,
+            whatsappDefaultLang: 'en',
+            whatsappSelectedTemplates: { booking: 'bhh_confirmation_as' }
+          }
+        }
+      },
+      appointments: {
+        'BHH-2026-00999': {
+          id: 'BHH-2026-00999',
+          patientName: 'Single Send Test',
+          patientPhone: '9871229599',
+          date: '2026-12-22',
+          timeSlot: '10:00 AM',
+          status: 'Confirmed'
+        }
+      }
+    });
+
+    const sent = [];
+    const res = createMockRes();
+    await handleBookingConfirmation(
+      { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00999' } },
+      res,
+      {
+        db,
+        fetchImpl: async (_url, opts) => {
+          sent.push(JSON.parse(opts.body));
+          return {
+            ok: true,
+            status: 200,
+            async json() { return { messages: [{ id: 'wamid.single.1' }] }; }
+          };
+        }
+      }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].template.name, 'bhh_confirmation_as');
+    assert.equal(sent[0].template.language.code, 'en');
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+  }
+});
+
+
