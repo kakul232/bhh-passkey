@@ -6,7 +6,7 @@ import {
   getClinicSettings,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
-  resolveTemplateTarget,
+  resolveTemplateTargets,
   sendTemplateMessage,
   writeWhatsAppLog
 } from './_lib/metaClient.js';
@@ -77,18 +77,18 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
       }
 
       const rxShareToken = await ensureRxShareToken(db, apt);
-      const { templateName, languageCodes } = resolveTemplateTarget(
+      const targets = resolveTemplateTargets(
         'feedback',
         clinicSettings,
         apt.preferredLang
       );
-      const components = buildFeedbackComponents(apt, rxShareToken, templateName);
+      const components = buildFeedbackComponents(apt, rxShareToken);
 
       let primaryMessageId = null;
       let anySuccess = false;
       let allSkipped = true;
 
-      for (const languageCode of languageCodes) {
+      for (const { templateName, languageCode } of targets) {
         const result = await sendTemplateMessage({
           to,
           templateName,

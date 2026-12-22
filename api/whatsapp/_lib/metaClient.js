@@ -30,34 +30,83 @@ export function isValidBookingId(bookingId) {
 }
 
 /**
- * Resolve Meta template name & language codes from clinic settings and patient preference.
+ * Parse the WHATSAPP_TEMPLATES JSON array environment variable.
+ * Expected format:
+ *   [{"type":"booking","template":"appointment_confirmation_1","lang":"en_US"}]
  */
-export function resolveTemplateTarget(type, clinicSettings = {}, patientPreferredLang = '') {
-  const envKey = type === 'feedback' ? 'WHATSAPP_FEEDBACK_TEMPLATE' : 'WHATSAPP_BOOKING_TEMPLATE';
-  const templateName = String(process.env[envKey] || '').trim();
-  if (!templateName) {
-    throw new Error(`Missing required environment variable: ${envKey}`);
+export function parseWhatsAppTemplates(raw = process.env.WHATSAPP_TEMPLATES) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    throw new Error('Missing required environment variable: WHATSAPP_TEMPLATES');
   }
 
-  const enCode = (process.env.WHATSAPP_LANG_EN || 'en_US').trim();
-  const asCode = (process.env.WHATSAPP_LANG_AS || 'as').trim();
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error('Invalid JSON in environment variable: WHATSAPP_TEMPLATES');
+  }
+
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error('WHATSAPP_TEMPLATES must be a non-empty JSON array.');
+  }
+
+  return parsed
+    .map((entry) => ({
+      type: String(entry?.type || '').trim().toLowerCase(),
+      templateName: String(entry?.template || entry?.templateName || '').trim(),
+      languageCode: String(entry?.lang || entry?.languageCode || '').trim()
+    }))
+    .filter((entry) => entry.type && entry.templateName && entry.languageCode);
+}
+
+function matchesLangFamily(code, pref) {
+  const c = String(code || '').toLowerCase();
+  const p = String(pref || '').toLowerCase();
+  return c === p || c.startsWith(`${p}_`) || c.startsWith(`${p}-`);
+}
+
+/**
+ * Resolve Meta template target(s) [{ templateName, languageCode }] from WHATSAPP_TEMPLATES.
+ */
+export function resolveTemplateTargets(type, clinicSettings = {}, patientPreferredLang = '') {
+  const targetType = String(type || '').trim().toLowerCase();
+  const entries = parseWhatsAppTemplates().filter((e) => e.type === targetType);
+
+  if (entries.length === 0) {
+    throw new Error(`No WhatsApp template configured in WHATSAPP_TEMPLATES for type "${targetType}".`);
+  }
 
   const rawPref = String(patientPreferredLang || '').trim().toLowerCase();
   const clinicDefault = String(clinicSettings?.whatsappDefaultLang || 'en').trim().toLowerCase();
 
-  if (rawPref === 'as') {
-    return { templateName, languageCodes: [asCode] };
+  if (rawPref) {
+    const matched = entries.filter((e) => matchesLangFamily(e.languageCode, rawPref));
+    if (matched.length > 0) return matched;
   }
-  if (rawPref === 'en') {
-    return { templateName, languageCodes: [enCode] };
-  }
+
   if (clinicDefault === 'bilingual') {
-    return { templateName, languageCodes: [enCode, asCode] };
+    return entries;
   }
-  if (clinicDefault === 'as') {
-    return { templateName, languageCodes: [asCode] };
+
+  if (clinicDefault) {
+    const matched = entries.filter((e) => matchesLangFamily(e.languageCode, clinicDefault));
+    if (matched.length > 0) return matched;
   }
-  return { templateName, languageCodes: [enCode] };
+
+  return [entries[0]];
+}
+
+/**
+ * Resolve Meta template name & language codes from WHATSAPP_TEMPLATES.
+ */
+export function resolveTemplateTarget(type, clinicSettings = {}, patientPreferredLang = '') {
+  const targets = resolveTemplateTargets(type, clinicSettings, patientPreferredLang);
+  return {
+    templateName: targets[0].templateName,
+    languageCodes: targets.map((t) => t.languageCode),
+    targets
+  };
 }
 
 /**

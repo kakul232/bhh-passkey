@@ -5,7 +5,7 @@ import {
   isValidBookingId,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
-  resolveTemplateTarget,
+  resolveTemplateTargets,
   sendTemplateMessage,
   writeWhatsAppLog
 } from './_lib/metaClient.js';
@@ -52,15 +52,15 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'invalid_phone' });
     }
 
-    const { templateName, languageCodes } = resolveTemplateTarget(
+    const targets = resolveTemplateTargets(
       'booking',
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildBookingConfirmationComponents(apt, clinicSettings, templateName);
+    const components = buildBookingConfirmationComponents(apt, clinicSettings);
 
     const results = [];
-    for (const languageCode of languageCodes) {
+    for (const { templateName, languageCode } of targets) {
       const result = await sendTemplateMessage({
         to,
         templateName,
@@ -68,7 +68,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
         components,
         fetchImpl
       });
-      results.push({ languageCode, ...result });
+      results.push({ templateName, languageCode, ...result });
 
       await writeWhatsAppLog(db, {
         type: 'booking_confirmation',

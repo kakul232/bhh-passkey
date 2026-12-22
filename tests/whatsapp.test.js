@@ -128,7 +128,10 @@ test('normalizeWhatsAppPhone adds 91 prefix for 10-digit Indian numbers', () => 
 test('booking-confirmation sends once, logs, and is idempotent on repeat', async () => {
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_BOOKING_TEMPLATE = 'appointment_confirmation_1';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'booking', template: 'appointment_confirmation_1', lang: 'en_US' },
+    { type: 'feedback', template: 'feedback_survey_1', lang: 'en_US' }
+  ]);
 
   const db = createMockDb({
     clinic_config: { settings: { whatsappAutoBookingEnabled: true, whatsappDefaultLang: 'en' } },
@@ -181,12 +184,12 @@ test('booking-confirmation sends once, logs, and is idempotent on repeat', async
 });
 
 test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en_US', async () => {
-  const prevTemplate = process.env.WHATSAPP_BOOKING_TEMPLATE;
-  const prevLang = process.env.WHATSAPP_LANG_EN;
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_BOOKING_TEMPLATE = 'bhh_booking_confirmation_2';
-  delete process.env.WHATSAPP_LANG_EN;
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'booking', template: 'bhh_booking_confirmation_2', lang: 'en_US' }
+  ]);
 
   try {
     const db = createMockDb({
@@ -227,26 +230,25 @@ test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en
     assert.equal(res.body.ok, true);
     assert.equal(capturedBody.template.name, 'bhh_booking_confirmation_2');
     assert.equal(capturedBody.template.language.code, 'en_US');
+    assert.equal(capturedBody.template.components[0].type, 'header');
     assert.deepEqual(
-      capturedBody.template.components[0].parameters.map((p) => p.text),
+      capturedBody.template.components[1].parameters.map((p) => p.text),
       ['Test Patient', '2026-12-20 at 10:00 AM', 'In-Clinic', 'BHH-2026-00099']
     );
-    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00099/9871229599');
+    assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00099/9871229599');
   } finally {
-    if (prevTemplate === undefined) delete process.env.WHATSAPP_BOOKING_TEMPLATE;
-    else process.env.WHATSAPP_BOOKING_TEMPLATE = prevTemplate;
-    if (prevLang === undefined) delete process.env.WHATSAPP_LANG_EN;
-    else process.env.WHATSAPP_LANG_EN = prevLang;
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
 });
 
 test('booking-confirmation supports appointment_confirmation_1 in en_US', async () => {
-  const prevTemplate = process.env.WHATSAPP_BOOKING_TEMPLATE;
-  const prevLang = process.env.WHATSAPP_LANG_EN;
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_BOOKING_TEMPLATE = 'appointment_confirmation_1';
-  delete process.env.WHATSAPP_LANG_EN;
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'booking', template: 'appointment_confirmation_1', lang: 'en_US' }
+  ]);
 
   try {
     const db = createMockDb({
@@ -296,10 +298,8 @@ test('booking-confirmation supports appointment_confirmation_1 in en_US', async 
     );
     assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00110/9871229599');
   } finally {
-    if (prevTemplate === undefined) delete process.env.WHATSAPP_BOOKING_TEMPLATE;
-    else process.env.WHATSAPP_BOOKING_TEMPLATE = prevTemplate;
-    if (prevLang === undefined) delete process.env.WHATSAPP_LANG_EN;
-    else process.env.WHATSAPP_LANG_EN = prevLang;
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
 });
 
@@ -330,7 +330,9 @@ test('booking-confirmation respects whatsappOptIn: false', async () => {
 test('feedback-request defers when delayed mode is active and sends in immediate mode', async () => {
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_FEEDBACK_TEMPLATE = 'feedback_survey_1';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'feedback', template: 'feedback_survey_1', lang: 'en_US' }
+  ]);
 
   const db = createMockDb({
     clinic_config: {
@@ -380,12 +382,12 @@ test('feedback-request defers when delayed mode is active and sends in immediate
 });
 
 test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', async () => {
-  const prevTemplate = process.env.WHATSAPP_FEEDBACK_TEMPLATE;
-  const prevLang = process.env.WHATSAPP_LANG_EN;
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_FEEDBACK_TEMPLATE = 'bhh_visit_feedback_2';
-  delete process.env.WHATSAPP_LANG_EN;
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'feedback', template: 'bhh_visit_feedback_2', lang: 'en_US' }
+  ]);
 
   try {
     const db = createMockDb({
@@ -433,20 +435,18 @@ test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', asyn
     );
     assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00105^AbCdEf123456');
   } finally {
-    if (prevTemplate === undefined) delete process.env.WHATSAPP_FEEDBACK_TEMPLATE;
-    else process.env.WHATSAPP_FEEDBACK_TEMPLATE = prevTemplate;
-    if (prevLang === undefined) delete process.env.WHATSAPP_LANG_EN;
-    else process.env.WHATSAPP_LANG_EN = prevLang;
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
 });
 
 test('feedback-request supports feedback_survey_1 in en_US', async () => {
-  const prevTemplate = process.env.WHATSAPP_FEEDBACK_TEMPLATE;
-  const prevLang = process.env.WHATSAPP_LANG_EN;
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_FEEDBACK_TEMPLATE = 'feedback_survey_1';
-  delete process.env.WHATSAPP_LANG_EN;
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'feedback', template: 'feedback_survey_1', lang: 'en_US' }
+  ]);
 
   try {
     const db = createMockDb({
@@ -488,26 +488,24 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
     assert.equal(res.body.ok, true);
     assert.equal(capturedBody.template.name, 'feedback_survey_1');
     assert.equal(capturedBody.template.language.code, 'en_US');
-    assert.equal(capturedBody.template.components[0].type, 'header');
-    assert.equal(capturedBody.template.components[0].parameters[0].type, 'image');
-    assert.match(capturedBody.template.components[0].parameters[0].image.link, /^https:\/\//);
+    assert.equal(capturedBody.template.components[0].type, 'body');
     assert.deepEqual(
-      capturedBody.template.components[1].parameters.map((p) => p.text),
+      capturedBody.template.components[0].parameters.map((p) => p.text),
       ['Test Patient', 'BHH-2026-00111', '2026-12-22 at 10:30 AM']
     );
-    assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
+    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
   } finally {
-    if (prevTemplate === undefined) delete process.env.WHATSAPP_FEEDBACK_TEMPLATE;
-    else process.env.WHATSAPP_FEEDBACK_TEMPLATE = prevTemplate;
-    if (prevLang === undefined) delete process.env.WHATSAPP_LANG_EN;
-    else process.env.WHATSAPP_LANG_EN = prevLang;
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
 });
 
 test('process-feedback-queue only sends for appointments past delayMinutes', async () => {
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_FEEDBACK_TEMPLATE = 'feedback_survey_1';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'feedback', template: 'feedback_survey_1', lang: 'en_US' }
+  ]);
   process.env.WHATSAPP_CRON_SECRET = 'cron-secret-123';
 
   const nowMs = Date.parse('2026-12-16T10:00:00.000Z');

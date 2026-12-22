@@ -4,6 +4,7 @@ import {
   buildOtpComponents,
   isValidBookingId,
   normalizeWhatsAppPhone,
+  resolveTemplateTargets,
   sendTemplateMessage,
   writeWhatsAppLog
 } from '../../whatsapp/_lib/metaClient.js';
@@ -545,8 +546,8 @@ export async function handleBookingOtpSend(req, res, deps = {}) {
     const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
 
     const to = `91${phone10}`;
-    const templateName = (process.env.WHATSAPP_OTP_TEMPLATE || 'bhh_otp').trim();
-    const languageCode = (process.env.WHATSAPP_OTP_LANG || process.env.WHATSAPP_LANG_EN || 'en_US').trim();
+    const [otpTarget] = resolveTemplateTargets('otp');
+    const { templateName, languageCode } = otpTarget;
     const components = buildOtpComponents(otp);
 
     const waResult = await sendTemplateMessage({

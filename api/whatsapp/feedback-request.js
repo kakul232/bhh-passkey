@@ -6,7 +6,7 @@ import {
   isValidBookingId,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
-  resolveTemplateTarget,
+  resolveTemplateTargets,
   sendTemplateMessage,
   writeWhatsAppLog
 } from './_lib/metaClient.js';
@@ -61,15 +61,15 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
     }
 
     const rxShareToken = await ensureRxShareToken(db, apt);
-    const { templateName, languageCodes } = resolveTemplateTarget(
+    const targets = resolveTemplateTargets(
       'feedback',
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildFeedbackComponents(apt, rxShareToken, templateName);
+    const components = buildFeedbackComponents(apt, rxShareToken);
 
     const results = [];
-    for (const languageCode of languageCodes) {
+    for (const { templateName, languageCode } of targets) {
       const result = await sendTemplateMessage({
         to,
         templateName,
@@ -77,7 +77,7 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
         components,
         fetchImpl
       });
-      results.push({ languageCode, ...result });
+      results.push({ templateName, languageCode, ...result });
 
       await writeWhatsAppLog(db, {
         type: 'feedback_request',

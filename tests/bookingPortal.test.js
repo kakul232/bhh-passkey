@@ -251,11 +251,13 @@ test('booking/reschedule and booking/cancel enforce session ownership and update
 test('booking/otp-send & otp-verify authenticate via bhh_otp, enforce cooldown/lockout, and enable cancel/reschedule', async () => {
   const prevPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const prevTemplate = process.env.WHATSAPP_OTP_TEMPLATE;
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'otp', template: 'bhh_otp', lang: 'en_US' }
+  ]);
   const prevCopyBtn = process.env.WHATSAPP_OTP_HAS_COPY_BUTTON;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_OTP_TEMPLATE = 'bhh_otp';
   process.env.WHATSAPP_OTP_HAS_COPY_BUTTON = 'true';
 
   try {
@@ -362,7 +364,8 @@ test('booking/otp-send & otp-verify authenticate via bhh_otp, enforce cooldown/l
   } finally {
     process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhoneId;
     process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
-    process.env.WHATSAPP_OTP_TEMPLATE = prevTemplate;
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
     process.env.WHATSAPP_OTP_HAS_COPY_BUTTON = prevCopyBtn;
   }
 });
