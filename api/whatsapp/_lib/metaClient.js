@@ -87,8 +87,9 @@ export function buildBookingConfirmationComponents(apt, _clinicSettings = {}, te
     .join(' at ');
 
   const headerImageUrl = (
+    process.env.WHATSAPP_BOOKING_HEADER_IMAGE_URL ||
     process.env.WHATSAPP_HEADER_IMAGE_URL ||
-    'https://barmanhomoeohall.in/logo/logo-light.png'
+    'https://barmanhomoeohall.in/whatsapp/booking-confirmation.jpg'
   ).trim();
 
   return [
@@ -135,8 +136,9 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
     .filter(Boolean)
     .join(' at ');
   const headerImageUrl = (
+    process.env.WHATSAPP_FEEDBACK_HEADER_IMAGE_URL ||
     process.env.WHATSAPP_HEADER_IMAGE_URL ||
-    'https://barmanhomoeohall.in/logo/logo-light.png'
+    'https://barmanhomoeohall.in/whatsapp/feedback-request.jpg'
   ).trim();
 
   return [
