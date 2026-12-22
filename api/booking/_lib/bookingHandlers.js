@@ -1,10 +1,22 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import { getAdminDb, getAdminMessaging, handleCors, sendError } from '../../_lib/passkeyServer.js';
-import { isValidBookingId, normalizeWhatsAppPhone } from '../../whatsapp/_lib/metaClient.js';
+import {
+  buildOtpComponents,
+  isValidBookingId,
+  normalizeWhatsAppPhone,
+  sendTemplateMessage,
+  writeWhatsAppLog
+} from '../../whatsapp/_lib/metaClient.js';
 import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
 
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RESEND_COOLDOWN_MS = 45 * 1000; // 45 seconds
+const OTP_RATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+const OTP_MAX_SENDS_PER_WINDOW = 5;
+const OTP_MAX_ATTEMPTS = 5;
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const OTP_REGEX = /^\d{6}$/;
 
 function getSessionSecret() {
   return (
@@ -457,5 +469,233 @@ export async function handleBookingReschedule(req, res, deps = {}) {
     return res.status(200).json({ success: true, appointment: updated });
   } catch (err) {
     return sendError(res, err, 'Could not reschedule this appointment.');
+  }
+}
+
+function hashOtp(phone10, otp) {
+  return createHmac('sha256', getSessionSecret())
+    .update(`otp:${phone10}:${otp}`)
+    .digest('hex');
+}
+
+function maskPhone10(phone10) {
+  if (!phone10 || phone10.length < 4) return '+91 ******';
+  return `+91 ${phone10.slice(0, 2)}••••${phone10.slice(-2)}`;
+}
+
+/**
+ * POST /api/booking/otp-send
+ * Generates a 6-digit OTP, stores only its HMAC hash in patient_otps/{phone10},
+ * verifies at least one non-Binned appointment exists for the phone, and sends it
+ * via Meta WhatsApp template `bhh_otp`.
+ */
+export async function handleBookingOtpSend(req, res, deps = {}) {
+  if (handleCors(req, res)) return;
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const phone10 = normalizePhone10(req.body?.phone);
+    if (!phone10 || phone10.length !== 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+
+    const db = deps.db || getAdminDb();
+    const fetchImpl = deps.fetchImpl || fetch;
+    const nowMs = deps.nowMs || Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const otpRef = db.collection('patient_otps').doc(phone10);
+    const existingSnap = await otpRef.get();
+    const existing = existingSnap.exists ? (existingSnap.data() || {}) : {};
+
+    // Check resend cooldown (45s)
+    const lastSentMs = existing.lastSentAt ? Date.parse(existing.lastSentAt) : 0;
+    if (lastSentMs && nowMs - lastSentMs < OTP_RESEND_COOLDOWN_MS) {
+      const retryAfterSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (nowMs - lastSentMs)) / 1000);
+      return res.status(429).json({
+        error: `Please wait ${retryAfterSec} seconds before asking for a new code.`,
+        retryAfterSec
+      });
+    }
+
+    // Check hourly cap (5 per hour)
+    const windowStartMs = existing.windowStartAt ? Date.parse(existing.windowStartAt) : 0;
+    const inSameWindow = windowStartMs && nowMs - windowStartMs < OTP_RATE_WINDOW_MS;
+    const prevSendCount = inSameWindow ? Number(existing.sendCount || 0) : 0;
+    if (prevSendCount >= OTP_MAX_SENDS_PER_WINDOW) {
+      return res.status(429).json({
+        error: 'Too many OTP requests for this number. Please try again in an hour or use your Booking ID.'
+      });
+    }
+
+    // Check bookings exist before spending WhatsApp balance
+    const existingBookings = await fetchAppointmentsForPatient(db, phone10, '');
+    if (existingBookings.length === 0) {
+      return res.status(404).json({
+        error: 'We could not find any bookings for this mobile number. Please check the number or book a new visit.'
+      });
+    }
+
+    const otp = deps.otpCode
+      ? String(deps.otpCode)
+      : String(randomInt(100000, 1000000));
+    const otpHash = hashOtp(phone10, otp);
+    const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
+
+    const to = `91${phone10}`;
+    const templateName = (process.env.WHATSAPP_OTP_TEMPLATE || 'bhh_otp').trim();
+    const languageCode = (process.env.WHATSAPP_OTP_LANG || process.env.WHATSAPP_LANG_EN || 'en_US').trim();
+    const components = buildOtpComponents(otp);
+
+    const waResult = await sendTemplateMessage({
+      to,
+      templateName,
+      languageCode,
+      components,
+      fetchImpl
+    });
+
+    await writeWhatsAppLog(db, {
+      type: 'otp_login',
+      to,
+      templateName,
+      languageCode,
+      status: waResult.ok ? 'sent' : (waResult.skipped ? 'skipped' : 'failed'),
+      messageId: waResult.messageId || null,
+      error: waResult.error || waResult.reason || null
+    });
+
+    if (!waResult.ok) {
+      if (waResult.skipped) {
+        return res.status(503).json({
+          error: 'WhatsApp OTP is not available right now. Please sign in using your Booking ID instead.'
+        });
+      }
+      return res.status(502).json({
+        error: 'Could not send the code on WhatsApp right now. Please try again or use your Booking ID.'
+      });
+    }
+
+    await otpRef.set({
+      otpHash,
+      expiresAt,
+      attempts: 0,
+      lastSentAt: nowIso,
+      sendCount: prevSendCount + 1,
+      windowStartAt: inSameWindow ? existing.windowStartAt : nowIso
+    });
+
+    return res.status(200).json({
+      success: true,
+      maskedPhone: maskPhone10(phone10),
+      expiresInSec: Math.floor(OTP_TTL_MS / 1000),
+      resendAfterSec: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000)
+    });
+  } catch (err) {
+    return sendError(res, err, 'Could not send OTP right now.');
+  }
+}
+
+/**
+ * POST /api/booking/otp-verify
+ * Verifies the 6-digit OTP against the HMAC hash in patient_otps/{phone10},
+ * consumes the OTP, issues a patient sessionToken, and returns all bookings
+ * associated with that mobile number.
+ */
+export async function handleBookingOtpVerify(req, res, deps = {}) {
+  if (handleCors(req, res)) return;
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const phone10 = normalizePhone10(req.body?.phone);
+    const otp = String(req.body?.otp || '').replace(/\D+/g, '');
+
+    if (!phone10 || phone10.length !== 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+    if (!OTP_REGEX.test(otp)) {
+      return res.status(400).json({ error: 'Please enter the 6-digit code sent on WhatsApp.' });
+    }
+
+    const db = deps.db || getAdminDb();
+    const nowMs = deps.nowMs || Date.now();
+    const otpRef = db.collection('patient_otps').doc(phone10);
+    const snap = await otpRef.get();
+
+    if (!snap.exists) {
+      return res.status(404).json({ error: 'This code has expired or was not requested. Please request a new code.' });
+    }
+
+    const record = snap.data() || {};
+    const expiresMs = record.expiresAt ? Date.parse(record.expiresAt) : 0;
+    if (!expiresMs || expiresMs < nowMs) {
+      await otpRef.delete?.().catch(() => {});
+      return res.status(410).json({ error: 'This code has expired. Please request a new code.' });
+    }
+
+    const attempts = Number(record.attempts || 0);
+    if (attempts >= OTP_MAX_ATTEMPTS) {
+      await otpRef.delete?.().catch(() => {});
+      return res.status(429).json({ error: 'Too many wrong attempts. Please request a new code.' });
+    }
+
+    const expectedHash = String(record.otpHash || '');
+    const actualHash = hashOtp(phone10, otp);
+    const a = Buffer.from(actualHash, 'utf8');
+    const b = Buffer.from(expectedHash, 'utf8');
+    const isMatch = a.length === b.length && timingSafeEqual(a, b);
+
+    if (!isMatch) {
+      const nextAttempts = attempts + 1;
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        await otpRef.delete?.().catch(() => {});
+        return res.status(429).json({ error: 'Too many wrong attempts. Please request a new code.' });
+      }
+      await otpRef.update({ attempts: nextAttempts });
+      const remaining = OTP_MAX_ATTEMPTS - nextAttempts;
+      return res.status(403).json({
+        error: `That code does not match. You have ${remaining} ${remaining === 1 ? 'try' : 'tries'} left.`
+      });
+    }
+
+    // Consume OTP immediately so it cannot be replayed
+    await otpRef.delete?.().catch(() => {});
+
+    const appointments = await fetchAppointmentsForPatient(db, phone10, '');
+    if (appointments.length === 0) {
+      return res.status(404).json({
+        error: 'We could not find any bookings for this mobile number.'
+      });
+    }
+
+    const upcoming = appointments.find(
+      (item) => item.status !== 'Cancelled' && item.status !== 'Completed' && item.status !== 'Binned'
+    );
+    const primary = upcoming || appointments[0];
+    const verifiedEmail = String(primary.patientEmail || '').trim().toLowerCase();
+
+    const sessionToken = signPatientSession(
+      { phone10, email: verifiedEmail, bookingId: primary.id },
+      nowMs
+    );
+
+    return res.status(200).json({
+      success: true,
+      sessionToken,
+      patient: {
+        name: primary.patientName,
+        phone: primary.patientPhone || phone10,
+        email: primary.patientEmail || '',
+        bookingId: primary.id
+      },
+      data: primary,
+      appointments
+    });
+  } catch (err) {
+    return sendError(res, err, 'Could not verify the code right now.');
   }
 }

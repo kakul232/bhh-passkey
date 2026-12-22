@@ -2,7 +2,9 @@ import { handleCors } from '../_lib/passkeyServer.js';
 import {
   handleBookingLookup,
   handleBookingCancel,
-  handleBookingReschedule
+  handleBookingReschedule,
+  handleBookingOtpSend,
+  handleBookingOtpVerify
 } from './_lib/bookingHandlers.js';
 
 /**
@@ -11,6 +13,8 @@ import {
  *   POST /api/booking/lookup
  *   POST /api/booking/cancel
  *   POST /api/booking/reschedule
+ *   POST /api/booking/otp-send
+ *   POST /api/booking/otp-verify
  */
 export default async function handler(req, res) {
   const rawAction = req.query?.action;
@@ -24,6 +28,12 @@ export default async function handler(req, res) {
   }
   if (action === 'reschedule') {
     return handleBookingReschedule(req, res);
+  }
+  if (action === 'otp-send') {
+    return handleBookingOtpSend(req, res);
+  }
+  if (action === 'otp-verify') {
+    return handleBookingOtpVerify(req, res);
   }
 
   if (handleCors(req, res)) return;

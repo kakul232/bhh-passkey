@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   handleBookingLookup,
   handleBookingCancel,
-  handleBookingReschedule
+  handleBookingReschedule,
+  handleBookingOtpSend,
+  handleBookingOtpVerify
 } from '../api/booking/_lib/bookingHandlers.js';
 
 function createMockRes() {
@@ -22,13 +24,24 @@ function createMockDb(initial = {}) {
   const store = {
     appointments: { ...(initial.appointments || {}) },
     booked_slots: { ...(initial.booked_slots || {}) },
-    staff_push_subscriptions: { ...(initial.staff_push_subscriptions || {}) }
+    staff_push_subscriptions: { ...(initial.staff_push_subscriptions || {}) },
+    patient_otps: { ...(initial.patient_otps || {}) },
+    whatsapp_logs: { ...(initial.whatsapp_logs || {}) }
   };
+
+  let logSeq = 0;
 
   return {
     store,
     collection(name) {
       return {
+        async add(data) {
+          logSeq += 1;
+          const id = `log-${logSeq}`;
+          store[name] = store[name] || {};
+          store[name][id] = { ...data };
+          return { id };
+        },
         doc(id) {
           return {
             async get() {
@@ -36,11 +49,15 @@ function createMockDb(initial = {}) {
               return { exists: Boolean(data), id, data: () => data };
             },
             async update(patch) {
+              store[name] = store[name] || {};
               store[name][id] = { ...(store[name][id] || {}), ...patch };
             },
             async set(data, opts) {
               store[name] = store[name] || {};
               store[name][id] = opts?.merge ? { ...(store[name][id] || {}), ...data } : { ...data };
+            },
+            async delete() {
+              if (store[name]) delete store[name][id];
             }
           };
         },
@@ -229,4 +246,123 @@ test('booking/reschedule and booking/cancel enforce session ownership and update
   assert.equal(cancelRes.statusCode, 200);
   assert.equal(cancelRes.body.appointment.status, 'Cancelled');
   assert.deepEqual(db.store.booked_slots['2026-12-23'].slots, ['04:00 PM']);
+});
+
+test('booking/otp-send & otp-verify authenticate via bhh_otp, enforce cooldown/lockout, and enable cancel/reschedule', async () => {
+  const prevPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevTemplate = process.env.WHATSAPP_OTP_TEMPLATE;
+  const prevCopyBtn = process.env.WHATSAPP_OTP_HAS_COPY_BUTTON;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_OTP_TEMPLATE = 'bhh_otp';
+  process.env.WHATSAPP_OTP_HAS_COPY_BUTTON = 'true';
+
+  try {
+    const sentPayloads = [];
+    const fetchImpl = async (_url, opts) => {
+      sentPayloads.push(JSON.parse(opts.body));
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { messages: [{ id: 'wamid.otp123' }] }; }
+      };
+    };
+
+    const db = createMockDb({
+      appointments: {
+        'BHH-1226-10001': {
+          id: 'BHH-1226-10001',
+          patientName: 'Ananya Roy',
+          patientPhone: '9876543210',
+          date: '2026-12-25',
+          timeSlot: '10:00 AM',
+          status: 'Confirmed'
+        },
+        'BHH-1226-10002': {
+          id: 'BHH-1226-10002',
+          patientName: 'Ananya Roy',
+          patientPhone: '+919876543210',
+          date: '2026-12-12',
+          timeSlot: '05:00 PM',
+          status: 'Completed'
+        }
+      },
+      booked_slots: {
+        '2026-12-25': { date: '2026-12-25', slots: ['10:00 AM'] }
+      }
+    });
+
+    const t0 = Date.parse('2026-12-22T12:00:00.000Z');
+
+    // No bookings -> 404 without calling Meta API
+    const noBookingRes = createMockRes();
+    await handleBookingOtpSend(
+      { method: 'POST', headers: {}, body: { phone: '9111111111' } },
+      noBookingRes,
+      { db, fetchImpl, nowMs: t0, otpCode: '123456' }
+    );
+    assert.equal(noBookingRes.statusCode, 404);
+    assert.equal(sentPayloads.length, 0);
+
+    // Valid send
+    const sendRes = createMockRes();
+    await handleBookingOtpSend(
+      { method: 'POST', headers: {}, body: { phone: '9876543210' } },
+      sendRes,
+      { db, fetchImpl, nowMs: t0, otpCode: '482910' }
+    );
+    assert.equal(sendRes.statusCode, 200);
+    assert.equal(sendRes.body.success, true);
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].template.name, 'bhh_otp');
+    assert.equal(sentPayloads[0].to, '919876543210');
+    assert.notEqual(db.store.patient_otps['9876543210'].otpHash, '482910');
+
+    // Resend within 45s cooldown -> 429
+    const cooldownRes = createMockRes();
+    await handleBookingOtpSend(
+      { method: 'POST', headers: {}, body: { phone: '9876543210' } },
+      cooldownRes,
+      { db, fetchImpl, nowMs: t0 + 10_000, otpCode: '654321' }
+    );
+    assert.equal(cooldownRes.statusCode, 429);
+
+    // Wrong OTP -> 403
+    const wrongRes = createMockRes();
+    await handleBookingOtpVerify(
+      { method: 'POST', headers: {}, body: { phone: '9876543210', otp: '000000' } },
+      wrongRes,
+      { db, nowMs: t0 + 20_000 }
+    );
+    assert.equal(wrongRes.statusCode, 403);
+
+    // Valid OTP -> 200, deletes OTP, returns all bookings + working sessionToken
+    const okRes = createMockRes();
+    await handleBookingOtpVerify(
+      { method: 'POST', headers: {}, body: { phone: '9876543210', otp: '482910' } },
+      okRes,
+      { db, nowMs: t0 + 30_000 }
+    );
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.success, true);
+    assert.equal(okRes.body.appointments.length, 2);
+    assert.equal(db.store.patient_otps['9876543210'], undefined);
+
+    // Session token from OTP works with cancel endpoint
+    const cancelRes = createMockRes();
+    await handleBookingCancel(
+      { method: 'POST', headers: {}, body: { sessionToken: okRes.body.sessionToken, bookingId: 'BHH-1226-10001' } },
+      cancelRes,
+      { db, messaging: null, nowMs: t0 + 35_000 }
+    );
+    assert.equal(cancelRes.statusCode, 200);
+    assert.equal(cancelRes.body.appointment.status, 'Cancelled');
+    assert.deepEqual(db.store.booked_slots['2026-12-25'].slots, []);
+  } finally {
+    process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhoneId;
+    process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    process.env.WHATSAPP_OTP_TEMPLATE = prevTemplate;
+    process.env.WHATSAPP_OTP_HAS_COPY_BUTTON = prevCopyBtn;
+  }
 });

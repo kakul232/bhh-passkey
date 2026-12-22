@@ -173,6 +173,39 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
 }
 
 /**
+ * Build Meta template components for WhatsApp OTP login (`bhh_otp`).
+ * Authentication templates with a Copy Code / One-Tap button require both body and url button params.
+ */
+export function buildOtpComponents(otp, options = {}) {
+  const code = String(otp || '').trim();
+  const hasCopyButton = options.hasCopyButton !== undefined
+    ? Boolean(options.hasCopyButton)
+    : String(process.env.WHATSAPP_OTP_HAS_COPY_BUTTON ?? 'true').trim().toLowerCase() !== 'false';
+
+  const components = [
+    {
+      type: 'body',
+      parameters: [
+        { type: 'text', text: code }
+      ]
+    }
+  ];
+
+  if (hasCopyButton) {
+    components.push({
+      type: 'button',
+      sub_type: 'url',
+      index: '0',
+      parameters: [
+        { type: 'text', text: code }
+      ]
+    });
+  }
+
+  return components;
+}
+
+/**
  * Generate a 12-char Base62 capability token using Node crypto.
  */
 export function generateShareToken(length = 12) {
