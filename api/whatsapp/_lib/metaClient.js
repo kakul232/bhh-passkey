@@ -91,9 +91,12 @@ export function buildBookingConfirmationComponents(apt, _clinicSettings = {}, te
     process.env.WHATSAPP_HEADER_IMAGE_URL ||
     'https://barmanhomoeohall.in/whatsapp/booking-confirmation.jpg'
   ).trim();
+  const hasHeaderImageEnv = String(process.env.WHATSAPP_BOOKING_HAS_HEADER_IMAGE || '').trim().toLowerCase();
+  const includeHeaderImage = hasHeaderImageEnv === 'true'
+    || (hasHeaderImageEnv !== 'false' && resolvedTemplate !== 'bhh_booking_confirmation_2');
 
   return [
-    ...(resolvedTemplate === 'appointment_confirmation_1'
+    ...(includeHeaderImage
       ? [{
           type: 'header',
           parameters: [
