@@ -468,6 +468,57 @@ export async function sendTemplateMessage({
 }
 
 /**
+ * Send a free-form WhatsApp text reply via Meta Cloud API.
+ * Only delivers within Meta's 24-hour customer service window after an inbound patient message.
+ */
+export async function sendTextMessage({ to, text, fetchImpl = fetch }) {
+  const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+
+  if (!phoneNumberId || !accessToken) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'whatsapp_not_configured'
+    };
+  }
+
+  const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || DEFAULT_GRAPH_VERSION).trim();
+  const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(phoneNumberId)}/messages`;
+
+  const response = await fetchImpl(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'text',
+      text: { body: String(text || '').trim() }
+    })
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      error: data?.error?.message || `Meta API error (${response.status})`,
+      raw: data
+    };
+  }
+
+  return {
+    ok: true,
+    messageId: data?.messages?.[0]?.id || null,
+    raw: data
+  };
+}
+
+/**
  * Persist an audit/delivery entry in whatsapp_logs.
  */
 export async function writeWhatsAppLog(db, entry) {

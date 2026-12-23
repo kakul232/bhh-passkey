@@ -1,5 +1,11 @@
 import { timingSafeEqual } from 'node:crypto';
-import { getAdminDb, sendError } from '../_lib/passkeyServer.js';
+import {
+  getAdminDb,
+  handleCors,
+  isAuthorizedDoctorEmail,
+  sendError,
+  verifyFirebaseBearerToken
+} from '../_lib/passkeyServer.js';
 import {
   buildFeedbackComponents,
   ensureRxShareToken,
@@ -8,6 +14,7 @@ import {
   normalizeWhatsAppPhone,
   resolveTemplateTargets,
   sendTemplateMessage,
+  sendTextMessage,
   writeWhatsAppLog
 } from './_lib/metaClient.js';
 import { handleProcessFollowupReminders } from './_lib/followupRemindersHandler.js';
@@ -28,8 +35,62 @@ function isAuthorizedCron(req) {
  * Scheduled worker to dispatch delayed (or missed immediate) post-visit feedback WhatsApp messages.
  */
 export async function handleProcessFeedbackQueue(req, res, deps = {}) {
+  if (handleCors(req, res)) return;
   if (req.method !== 'POST' && req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // Authenticated doctor free-form reply (inside Meta 24-hour customer service window)
+  if (req.method === 'POST' && req.body?.action === 'reply') {
+    try {
+      const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
+      const decoded = await verifyFn(req);
+      if (!decoded?.email || !isAuthorizedDoctorEmail(decoded.email)) {
+        return res.status(403).json({ ok: false, error: 'Authorized doctor account required.' });
+      }
+
+      const to = normalizeWhatsAppPhone(req.body?.to || '');
+      const text = String(req.body?.text || '').trim().slice(0, 4000);
+      if (!isValidWhatsAppPhone(to)) {
+        return res.status(400).json({ ok: false, error: 'Valid recipient phone number is required.' });
+      }
+      if (!text) {
+        return res.status(400).json({ ok: false, error: 'Reply message text cannot be empty.' });
+      }
+
+      const db = deps.db || getAdminDb();
+      const fetchImpl = deps.fetchImpl || fetch;
+      const result = await sendTextMessage({ to, text, fetchImpl });
+
+      await writeWhatsAppLog(db, {
+        type: 'doctor_reply',
+        to,
+        text,
+        sentBy: decoded.email,
+        status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
+        messageId: result.messageId || null,
+        error: result.error || result.reason || null
+      });
+
+      if (!result.ok) {
+        if (result.skipped) {
+          return res.status(200).json({ ok: true, skipped: true, reason: result.reason || 'whatsapp_not_configured' });
+        }
+        return res.status(502).json({
+          ok: false,
+          error: result.error || 'Could not send WhatsApp reply.'
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        to,
+        messageId: result.messageId || null,
+        sentAt: new Date().toISOString()
+      });
+    } catch (err) {
+      return sendError(res, err, 'Could not send WhatsApp reply.');
+    }
   }
 
   if (!isAuthorizedCron(req)) {
