@@ -235,9 +235,13 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
  * Build Meta template components for daily follow-up reminder (`bhh_followup_as`).
  * URL button opens /booking pre-selected as Follow-up with previous Booking ID (no token/PHI in URL).
  */
-export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr) {
+export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr, rxShareToken = '') {
   const bookingId = String(apt.id || '').trim();
   const urlSuffix = `?type=followup&caseId=${encodeURIComponent(bookingId)}`;
+  const feedbackToken = String(rxShareToken || apt.rxShareToken || '').trim();
+  const feedbackUrlSuffix = feedbackToken
+    ? `${encodeURIComponent(bookingId)}^${encodeURIComponent(feedbackToken)}`
+    : '';
 
   const headerImageUrl = (
     process.env.WHATSAPP_FOLLOWUP_HEADER_IMAGE_URL ||
@@ -273,7 +277,17 @@ export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr)
       parameters: [
         { type: 'text', text: urlSuffix }
       ]
-    }
+    },
+    ...(feedbackUrlSuffix
+      ? [{
+          type: 'button',
+          sub_type: 'url',
+          index: '1',
+          parameters: [
+            { type: 'text', text: feedbackUrlSuffix }
+          ]
+        }]
+      : [])
   ];
 }
 

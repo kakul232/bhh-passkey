@@ -1,6 +1,7 @@
 import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
   buildFollowupReminderComponents,
+  ensureRxShareToken,
   getClinicSettings,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
@@ -125,6 +126,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
     let skipped = 0;
     let failed = 0;
     const preview = [];
+    const pendingJobs = [];
 
     for (const [, records] of byPhone.entries()) {
       records.sort((a, b) => getSortTimestamp(b.apt) - getSortTimestamp(a.apt));
@@ -199,54 +201,65 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         continue;
       }
 
-      const components = buildFollowupReminderComponents(
-        latestApt,
-        bucket.label,
-        info.targetDateStr
-      );
+      pendingJobs.push({ latest, latestApt, to, bucket, info, targets });
+    }
 
-      let anySuccess = false;
-      let allSkipped = true;
-      for (const { templateName, languageCode } of targets) {
-        const result = await sendTemplateMessage({
-          to,
-          templateName,
-          languageCode,
-          components,
-          fetchImpl
-        });
+    // Send in bounded parallel batches of 5 so large runs finish well under cron-job.org's 30s timeout
+    const BATCH_SIZE = 5;
+    for (let i = 0; i < pendingJobs.length; i += BATCH_SIZE) {
+      const batch = pendingJobs.slice(i, i + BATCH_SIZE);
+      await Promise.all(batch.map(async ({ latest, latestApt, to, bucket, info, targets }) => {
+        const rxShareToken = await ensureRxShareToken(db, latestApt);
+        const components = buildFollowupReminderComponents(
+          latestApt,
+          bucket.label,
+          info.targetDateStr,
+          rxShareToken
+        );
 
-        await writeWhatsAppLog(db, {
-          type: 'followup_reminder',
-          bookingId: latestApt.id,
-          to,
-          templateName,
-          languageCode,
-          bucket: bucket.key,
-          targetDate: info.targetDateStr,
-          status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
-          messageId: result.messageId || null,
-          error: result.error || result.reason || null
-        });
+        let anySuccess = false;
+        let allSkipped = true;
+        for (const { templateName, languageCode } of targets) {
+          const result = await sendTemplateMessage({
+            to,
+            templateName,
+            languageCode,
+            components,
+            fetchImpl
+          });
 
-        if (result.ok) {
-          anySuccess = true;
-          allSkipped = false;
-        } else if (!result.skipped) {
-          allSkipped = false;
+          await writeWhatsAppLog(db, {
+            type: 'followup_reminder',
+            bookingId: latestApt.id,
+            to,
+            templateName,
+            languageCode,
+            bucket: bucket.key,
+            targetDate: info.targetDateStr,
+            status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
+            messageId: result.messageId || null,
+            error: result.error || result.reason || null
+          });
+
+          if (result.ok) {
+            anySuccess = true;
+            allSkipped = false;
+          } else if (!result.skipped) {
+            allSkipped = false;
+          }
         }
-      }
 
-      if (anySuccess) {
-        sent += 1;
-        await latest.ref.update({
-          [`whatsappFollowupRemindersSent.${bucket.key}`]: new Date().toISOString()
-        });
-      } else if (allSkipped) {
-        skipped += 1;
-      } else {
-        failed += 1;
-      }
+        if (anySuccess) {
+          sent += 1;
+          await latest.ref.update({
+            [`whatsappFollowupRemindersSent.${bucket.key}`]: new Date().toISOString()
+          });
+        } else if (allSkipped) {
+          skipped += 1;
+        } else {
+          failed += 1;
+        }
+      }));
     }
 
     return res.status(200).json({
