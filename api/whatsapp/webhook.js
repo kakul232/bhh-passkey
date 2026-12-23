@@ -104,12 +104,26 @@ export async function handleWebhook(req, res, deps = {}) {
             '';
           const text = rawText ? String(rawText).trim().slice(0, 1000) : null;
 
+          const mediaObj =
+            msg.image ||
+            msg.sticker ||
+            msg.audio ||
+            msg.video ||
+            msg.document ||
+            null;
+          const mediaId = mediaObj?.id ? String(mediaObj.id).trim() : null;
+          const mediaMimeType = mediaObj?.mime_type ? String(mediaObj.mime_type).trim() : null;
+          const mediaFilename = msg.document?.filename ? String(msg.document.filename).trim().slice(0, 200) : null;
+
           await writeWhatsAppLog(db, {
             type: 'webhook_inbound',
             messageId: msg.id || null,
             from: msg.from || null,
             messageType: msg.type || 'unknown',
             text,
+            ...(mediaId ? { mediaId } : {}),
+            ...(mediaMimeType ? { mediaMimeType } : {}),
+            ...(mediaFilename ? { mediaFilename } : {}),
             timestamp: msg.timestamp || null
           });
 

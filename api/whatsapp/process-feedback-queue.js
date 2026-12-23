@@ -40,6 +40,60 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  // Authenticated doctor media proxy for inbound WhatsApp stickers/images/audio/video/documents
+  if (req.method === 'GET' && req.query?.mediaId) {
+    try {
+      const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
+      const decoded = await verifyFn(req);
+      if (!decoded?.email || !isAuthorizedDoctorEmail(decoded.email)) {
+        return res.status(403).json({ error: 'Authorized doctor account required.' });
+      }
+
+      const mediaId = String(req.query.mediaId || '').trim();
+      if (!/^[A-Za-z0-9_-]{4,128}$/.test(mediaId)) {
+        return res.status(400).json({ error: 'Invalid mediaId.' });
+      }
+
+      const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+      if (!accessToken) {
+        return res.status(503).json({ error: 'WhatsApp access token is not configured.' });
+      }
+
+      const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || 'v21.0').trim();
+      const fetchImpl = deps.fetchImpl || fetch;
+
+      const metaRes = await fetchImpl(
+        `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(mediaId)}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      const metaJson = await metaRes.json().catch(() => ({}));
+      if (!metaRes.ok || !metaJson?.url) {
+        return res.status(metaRes.status === 404 ? 404 : 502).json({
+          error: metaJson?.error?.message || 'Could not retrieve WhatsApp media metadata.'
+        });
+      }
+
+      const binRes = await fetchImpl(metaJson.url, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (!binRes.ok) {
+        return res.status(502).json({ error: 'Could not download WhatsApp media.' });
+      }
+
+      const arrayBuf = await binRes.arrayBuffer();
+      if (arrayBuf.byteLength > 5 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Media file exceeds 5 MB preview limit.' });
+      }
+
+      const mimeType = String(metaJson.mime_type || binRes.headers?.get?.('content-type') || 'application/octet-stream');
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.status(200).send(Buffer.from(arrayBuf));
+    } catch (err) {
+      return sendError(res, err, 'Could not fetch WhatsApp media.');
+    }
+  }
+
   // Authenticated doctor free-form reply (inside Meta 24-hour customer service window)
   if (req.method === 'POST' && req.body?.action === 'reply') {
     try {
