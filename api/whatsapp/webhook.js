@@ -1,4 +1,5 @@
-import { getAdminDb, sendError } from '../_lib/passkeyServer.js';
+import { getAdminDb, getAdminMessaging, sendError } from '../_lib/passkeyServer.js';
+import { sendFcmPatientPush } from '../push/_lib/fcmClient.js';
 import {
   getClinicSettings,
   normalizeWhatsAppPhone,
@@ -127,6 +128,50 @@ export async function handleWebhook(req, res, deps = {}) {
             timestamp: msg.timestamp || null
           });
 
+          const senderPhone = normalizeWhatsAppPhone(msg.from || '');
+          const sanitizedPreview = (text || `[${msg.type || 'media'} message]`)
+            .replace(/[\r\n\t]+/g, ' ')
+            .trim()
+            .slice(0, 500);
+
+          // Notify signed-in doctor devices via FCM push (never fail webhook ACK if push fails)
+          try {
+            const messaging = deps.messaging || getAdminMessaging();
+            const subSnap = await db
+              .collection('staff_push_subscriptions')
+              .where('role', '==', 'doctor')
+              .limit(25)
+              .get();
+
+            if (subSnap.docs.length > 0) {
+              const fcmPayload = {
+                title: `New WhatsApp — ${senderPhone || 'Patient'}`,
+                body: sanitizedPreview.slice(0, 140),
+                url: '/doctor/messages',
+                tag: `bhh-wa-inbound-${msg.id || senderPhone || Date.now()}`,
+                actions: [{ action: 'open', title: 'Open Chat' }]
+              };
+              const fcmApt = { id: '', patientName: '', patientPhone: senderPhone };
+
+              for (const docSnap of subSnap.docs) {
+                const sub = docSnap.data() || {};
+                const fcmToken = String(sub.fcmToken || '').trim();
+                if (!fcmToken) continue;
+                const pushRes = await sendFcmPatientPush({
+                  messaging,
+                  fcmToken,
+                  payload: fcmPayload,
+                  apt: fcmApt
+                });
+                if (pushRes.invalidToken) {
+                  await docSnap.ref.delete().catch(() => {});
+                }
+              }
+            }
+          } catch (pushErr) {
+            console.warn('[whatsapp webhook] FCM push failed:', pushErr?.message || pushErr);
+          }
+
           // Optional auto-forward inbound patient reply to clinic/doctor WhatsApp number from Clinic Settings
           const clinicSettings = await getClinicSettings(db);
           const forwardToRaw = String(
@@ -135,14 +180,9 @@ export async function handleWebhook(req, res, deps = {}) {
             ''
           ).trim();
           const forwardTo = normalizeWhatsAppPhone(forwardToRaw);
-          const senderPhone = normalizeWhatsAppPhone(msg.from || '');
           if (forwardTo && senderPhone && forwardTo !== senderPhone) {
             const templateName = (process.env.WHATSAPP_INBOUND_TEMPLATE || 'patient_responds_en').trim();
             const languageCode = (process.env.WHATSAPP_INBOUND_LANG || 'en').trim();
-            const sanitizedPreview = (text || `[${msg.type || 'media'} message]`)
-              .replace(/[\r\n\t]+/g, ' ')
-              .trim()
-              .slice(0, 500);
 
             const fwdResult = await sendTemplateMessage({
               to: forwardTo,
