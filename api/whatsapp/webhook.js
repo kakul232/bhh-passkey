@@ -2,16 +2,22 @@ import { getAdminDb, sendError } from '../_lib/passkeyServer.js';
 import { writeWhatsAppLog } from './_lib/metaClient.js';
 
 /**
- * Meta WhatsApp Cloud API Webhook endpoint:
+ * Meta Cloud API Webhook endpoint (WhatsApp + Facebook Page Messenger log-only):
  * - GET: Hub verification challenge
- * - POST: Delivery status updates (sent/delivered/read/failed) & incoming message notifications
+ * - POST:
+ *   - WhatsApp (object: "whatsapp_business_account"): delivery statuses & inbound notifications -> whatsapp_logs
+ *   - Facebook Page Messenger (object: "page"): log-only inbound events (no auto-reply) -> messenger_logs
  */
 export async function handleWebhook(req, res, deps = {}) {
   if (req.method === 'GET') {
     const mode = req.query?.['hub.mode'];
     const token = req.query?.['hub.verify_token'];
     const challenge = req.query?.['hub.challenge'];
-    const expectedToken = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+    const expectedToken = (
+      process.env.FB_WEBHOOK_VERIFY_TOKEN ||
+      process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN ||
+      ''
+    ).trim();
 
     if (mode === 'subscribe' && expectedToken && token === expectedToken) {
       return res.status(200).send(String(challenge || ''));
@@ -25,7 +31,42 @@ export async function handleWebhook(req, res, deps = {}) {
 
   try {
     const db = deps.db || getAdminDb();
+    const objectType = String(req.body?.object || '').trim().toLowerCase();
     const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+
+    // Facebook Page Messenger (log-only, no auto-reply, DPDPA-safe minimal metadata)
+    if (objectType === 'page') {
+      const nowIso = new Date().toISOString();
+      for (const entry of entries) {
+        const pageId = entry?.id || null;
+        const messagingEvents = Array.isArray(entry?.messaging) ? entry.messaging : [];
+        for (const ev of messagingEvents) {
+          const eventType = ev?.message
+            ? 'message'
+            : ev?.postback
+              ? 'postback'
+              : ev?.read
+                ? 'read'
+                : ev?.delivery
+                  ? 'delivery'
+                  : 'other';
+
+          await db.collection('messenger_logs').add({
+            pageId,
+            senderId: ev?.sender?.id || null,
+            recipientId: ev?.recipient?.id || null,
+            eventType,
+            messageId: ev?.message?.mid || null,
+            isEcho: Boolean(ev?.message?.is_echo),
+            hasText: Boolean(ev?.message?.text),
+            hasAttachments: Array.isArray(ev?.message?.attachments) && ev.message.attachments.length > 0,
+            timestamp: ev?.timestamp || null,
+            createdAt: nowIso
+          });
+        }
+      }
+      return res.status(200).json({ received: true });
+    }
 
     for (const entry of entries) {
       const changes = Array.isArray(entry?.changes) ? entry.changes : [];
@@ -46,11 +87,23 @@ export async function handleWebhook(req, res, deps = {}) {
         }
 
         for (const msg of messages) {
+          const rawText =
+            msg.text?.body ||
+            msg.button?.text ||
+            msg.interactive?.button_reply?.title ||
+            msg.interactive?.list_reply?.title ||
+            msg.image?.caption ||
+            msg.document?.caption ||
+            msg.video?.caption ||
+            '';
+          const text = rawText ? String(rawText).trim().slice(0, 1000) : null;
+
           await writeWhatsAppLog(db, {
             type: 'webhook_inbound',
             messageId: msg.id || null,
             from: msg.from || null,
             messageType: msg.type || 'unknown',
+            text,
             timestamp: msg.timestamp || null
           });
         }
