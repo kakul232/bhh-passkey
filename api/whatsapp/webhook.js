@@ -1,5 +1,10 @@
 import { getAdminDb, sendError } from '../_lib/passkeyServer.js';
-import { writeWhatsAppLog } from './_lib/metaClient.js';
+import {
+  getClinicSettings,
+  normalizeWhatsAppPhone,
+  sendTemplateMessage,
+  writeWhatsAppLog
+} from './_lib/metaClient.js';
 
 /**
  * Meta Cloud API Webhook endpoint (WhatsApp + Facebook Page Messenger log-only):
@@ -31,6 +36,7 @@ export async function handleWebhook(req, res, deps = {}) {
 
   try {
     const db = deps.db || getAdminDb();
+    const fetchImpl = deps.fetchImpl || fetch;
     const objectType = String(req.body?.object || '').trim().toLowerCase();
     const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
 
@@ -106,6 +112,51 @@ export async function handleWebhook(req, res, deps = {}) {
             text,
             timestamp: msg.timestamp || null
           });
+
+          // Optional auto-forward inbound patient reply to clinic/doctor WhatsApp number from Clinic Settings
+          const clinicSettings = await getClinicSettings(db);
+          const forwardToRaw = String(
+            clinicSettings?.whatsappForwardToPhone ||
+            process.env.WHATSAPP_FORWARD_TO_PHONE ||
+            ''
+          ).trim();
+          const forwardTo = normalizeWhatsAppPhone(forwardToRaw);
+          const senderPhone = normalizeWhatsAppPhone(msg.from || '');
+          if (forwardTo && senderPhone && forwardTo !== senderPhone) {
+            const templateName = (process.env.WHATSAPP_INBOUND_TEMPLATE || 'patient_responds_en').trim();
+            const languageCode = (process.env.WHATSAPP_INBOUND_LANG || 'en').trim();
+            const sanitizedPreview = (text || `[${msg.type || 'media'} message]`)
+              .replace(/[\r\n\t]+/g, ' ')
+              .trim()
+              .slice(0, 500);
+
+            const fwdResult = await sendTemplateMessage({
+              to: forwardTo,
+              templateName,
+              languageCode,
+              components: [
+                {
+                  type: 'body',
+                  parameters: [
+                    { type: 'text', text: senderPhone },
+                    { type: 'text', text: sanitizedPreview }
+                  ]
+                }
+              ],
+              fetchImpl
+            });
+
+            await writeWhatsAppLog(db, {
+              type: 'inbound_forward',
+              to: forwardTo,
+              from: senderPhone,
+              templateName,
+              languageCode,
+              status: fwdResult.ok ? 'sent' : (fwdResult.skipped ? 'skipped' : 'failed'),
+              messageId: fwdResult.messageId || null,
+              error: fwdResult.error || fwdResult.reason || null
+            });
+          }
         }
       }
     }
