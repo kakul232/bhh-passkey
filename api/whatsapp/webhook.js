@@ -1,6 +1,7 @@
 import { getAdminDb, getAdminMessaging, sendError } from '../_lib/passkeyServer.js';
 import { sendFcmPatientPush } from '../push/_lib/fcmClient.js';
 import {
+  formatMetaStatusError,
   getClinicSettings,
   normalizeWhatsAppPhone,
   sendTemplateMessage,
@@ -83,13 +84,16 @@ export async function handleWebhook(req, res, deps = {}) {
         const messages = Array.isArray(value.messages) ? value.messages : [];
 
         for (const st of statuses) {
+          const errors = Array.isArray(st.errors) ? st.errors : null;
+          const errorText = formatMetaStatusError(errors);
           await writeWhatsAppLog(db, {
             type: 'webhook_status',
             messageId: st.id || null,
             recipientId: st.recipient_id || null,
             status: st.status || 'unknown',
             timestamp: st.timestamp || null,
-            errors: Array.isArray(st.errors) ? st.errors : null
+            errors,
+            ...(errorText ? { error: errorText } : {})
           });
         }
 

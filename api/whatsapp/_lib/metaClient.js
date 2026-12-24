@@ -519,6 +519,76 @@ export async function sendTextMessage({ to, text, fetchImpl = fetch }) {
 }
 
 /**
+ * Build a readable summary text of the actual template message sent to the patient,
+ * stored in `whatsapp_logs.text` so WhatsApp Chat Inbox shows real message content
+ * instead of just `Sent bhh_confirmation_as (BHH-...)`.
+ */
+export function buildTemplateLogText({
+  kind,
+  apt = {},
+  languageCode = '',
+  templateName = '',
+  statusLabel = '',
+  targetDateStr = ''
+} = {}) {
+  const isAs = /^as\b|_as$/i.test(String(languageCode || '').trim())
+    || /_as$/i.test(String(templateName || '').trim());
+  const name = String(apt.patientName || 'Patient').trim();
+  const bookingId = String(apt.id || '').trim();
+  const dateAndTime = [apt.date, apt.timeSlot]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean)
+    .join(' at ');
+
+  if (kind === 'booking') {
+    const visitType = formatVisitType(apt);
+    if (isAs) {
+      return `নমস্কাৰ ${name}, বাৰ্মান হোমিও হলত আপোনাৰ এপইণ্টমেণ্ট নিশ্চিত হৈছে।\nতাৰিখ আৰু সময়: ${dateAndTime || 'Scheduled Slot'}\nধৰণ: ${visitType}\nBooking ID: ${bookingId}`;
+    }
+    return `Namaskar ${name}, your appointment at Barman Homoeo Hall is confirmed.\nDate & Time: ${dateAndTime || 'Scheduled Slot'}\nVisit Type: ${visitType}\nBooking ID: ${bookingId}`;
+  }
+
+  if (kind === 'feedback') {
+    if (isAs) {
+      return `নমস্কাৰ ${name}, বাৰ্মান হোমিও হললৈ অহাৰ বাবে ধন্যবাদ (${dateAndTime || 'recent visit'}).\nBooking ID: ${bookingId}\nঅনুগ্ৰহ কৰি আপোনাৰ মতামত জনাওক আৰু প্ৰেছক্ৰিপশ্বন চাওক।`;
+    }
+    return `Namaskar ${name}, thank you for visiting Barman Homoeo Hall (${dateAndTime || 'your recent visit'}).\nBooking ID: ${bookingId}\nShare your feedback and view your prescription using the link sent.`;
+  }
+
+  if (kind === 'followup') {
+    if (isAs) {
+      return `নমস্কাৰ ${name}, আপোনাৰ ফ'ল-আপ পৰামৰ্শৰ সোঁৱৰণী (${statusLabel || ''}).\nতাৰিখ: ${targetDateStr || ''}\nBooking ID: ${bookingId}`;
+    }
+    return `Namaskar ${name}, follow-up consultation reminder (${statusLabel || ''}).\nTarget Date: ${targetDateStr || ''}\nBooking ID: ${bookingId}`;
+  }
+
+  return '';
+}
+
+/**
+ * Format Meta webhook `statuses[].errors` into a single human-readable error string.
+ */
+export function formatMetaStatusError(errors) {
+  if (!Array.isArray(errors) || errors.length === 0) return null;
+  const parts = errors
+    .map((err) => {
+      if (!err) return '';
+      if (typeof err === 'string') return err.trim();
+      const code = err.code ?? '';
+      const title = String(err.title || err.message || '').trim();
+      const details = String(err.error_data?.details || err.details || '').trim();
+      const msg = details && details !== title
+        ? (title ? `${title} — ${details}` : details)
+        : title;
+      if (code && msg) return `${code}: ${msg}`;
+      if (code) return `Error ${code}`;
+      return msg;
+    })
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join('; ') : null;
+}
+
+/**
  * Persist an audit/delivery entry in whatsapp_logs.
  */
 export async function writeWhatsAppLog(db, entry) {

@@ -1,6 +1,7 @@
 import { getAdminDb, handleCors, sendError } from '../_lib/passkeyServer.js';
 import {
   buildBookingConfirmationComponents,
+  buildTemplateLogText,
   getClinicSettings,
   isValidBookingId,
   isValidWhatsAppPhone,
@@ -85,6 +86,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
         to,
         templateName,
         languageCode,
+        text: buildTemplateLogText({ kind: 'booking', apt, languageCode, templateName }),
         status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
         messageId: result.messageId || null,
         error: result.error || result.reason || null

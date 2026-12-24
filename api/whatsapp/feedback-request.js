@@ -1,6 +1,7 @@
 import { getAdminDb, handleCors, sendError } from '../_lib/passkeyServer.js';
 import {
   buildFeedbackComponents,
+  buildTemplateLogText,
   ensureRxShareToken,
   getClinicSettings,
   isValidBookingId,
@@ -85,6 +86,7 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
         to,
         templateName,
         languageCode,
+        text: buildTemplateLogText({ kind: 'feedback', apt, languageCode, templateName }),
         status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
         messageId: result.messageId || null,
         error: result.error || result.reason || null

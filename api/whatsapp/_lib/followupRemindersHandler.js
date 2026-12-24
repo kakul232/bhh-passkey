@@ -1,6 +1,7 @@
 import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
   buildFollowupReminderComponents,
+  buildTemplateLogText,
   ensureRxShareToken,
   getClinicSettings,
   isValidWhatsAppPhone,
@@ -236,6 +237,14 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
             languageCode,
             bucket: bucket.key,
             targetDate: info.targetDateStr,
+            text: buildTemplateLogText({
+              kind: 'followup',
+              apt: latestApt,
+              languageCode,
+              templateName,
+              statusLabel: bucket.label,
+              targetDateStr: info.targetDateStr
+            }),
             status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
             messageId: result.messageId || null,
             error: result.error || result.reason || null
