@@ -543,21 +543,21 @@ export function buildTemplateLogText({
   if (kind === 'booking') {
     const visitType = formatVisitType(apt);
     if (isAs) {
-      return `নমস্কাৰ ${name}, বাৰ্মান হোমিও হলত আপোনাৰ এপইণ্টমেণ্ট নিশ্চিত হৈছে।\nতাৰিখ আৰু সময়: ${dateAndTime || 'Scheduled Slot'}\nধৰণ: ${visitType}\nBooking ID: ${bookingId}`;
+      return `নমস্কাৰ ${name}, বৰ্মন হোমিঅ' হলত ডাঃ বৰ্মনৰ সৈতে আপোনাৰ পৰামৰ্শৰ সময় নিশ্চিত হ'ল।\n\nপৰামৰ্শৰ সময়: ${dateAndTime || 'Scheduled Slot'}\nধৰণ: ${visitType}\nবুকিং নং: ${bookingId}\n\n- অনুগ্ৰহ কৰি দিয়া সময়ৰ ৩০ মিনিট আগতে ক্লিনিকত উপস্থিত থাকিলে সুবিধা হ'ব।\n- কোনো অসুবিধা হ'লে বা সময় সলনি কৰিবলগীয়া থাকিলে আমাক নিঃসংকোচে জনাব।\n\nআপোনাৰ সুস্বাস্থ্য কামনা কৰিলোঁ। 🙏`;
     }
     return `Namaskar ${name}, your appointment at Barman Homoeo Hall is confirmed.\nDate & Time: ${dateAndTime || 'Scheduled Slot'}\nVisit Type: ${visitType}\nBooking ID: ${bookingId}`;
   }
 
   if (kind === 'feedback') {
     if (isAs) {
-      return `নমস্কাৰ ${name}, বাৰ্মান হোমিও হললৈ অহাৰ বাবে ধন্যবাদ (${dateAndTime || 'recent visit'}).\nBooking ID: ${bookingId}\nঅনুগ্ৰহ কৰি আপোনাৰ মতামত জনাওক আৰু প্ৰেছক্ৰিপশ্বন চাওক।`;
+      return `নমস্কাৰ ${name}, আজি বৰ্মন হোমিঅ' হলত ডাঃ বৰ্মনৰ সৈতে আপোনাৰ পৰামৰ্শ সম্পূৰ্ণ হ'ল।\n\nবুকিং নং: ${bookingId}\nতাৰিখ আৰু সময়: ${dateAndTime || 'Scheduled Slot'}\n\nঅনুগ্ৰহ কৰি দিয়া নিয়ম অনুসৰি ঔষধবোৰ নিয়মীয়াকৈ ল'ব। আজিৰ পৰামৰ্শ কেনে পালে, সময় পালে তলৰ বুটামত টিপি আমাক জনালে বৰ ভাল লাগিব। কিবা বুজিবলৈ অসুবিধা হ'লে বা সুধিবলগীয়া থাকিলে নিশ্চয় জনাব।\n\nআপোনাৰ সুস্বাস্থ্য কামনা কৰিলোঁ। 🙏💐`;
     }
     return `Namaskar ${name}, thank you for visiting Barman Homoeo Hall (${dateAndTime || 'your recent visit'}).\nBooking ID: ${bookingId}\nShare your feedback and view your prescription using the link sent.`;
   }
 
   if (kind === 'followup') {
     if (isAs) {
-      return `নমস্কাৰ ${name}, আপোনাৰ ফ'ল-আপ পৰামৰ্শৰ সোঁৱৰণী (${statusLabel || ''}).\nতাৰিখ: ${targetDateStr || ''}\nBooking ID: ${bookingId}`;
+      return `নমস্কাৰ ${name}, আপুনি ভালে আছেনে? বৰ্মন হোমিঅ' হলৰ পৰা আপোনাৰ পৰৱৰ্তী চেকআপৰ (Follow-up) কথা মনত পেলাই দিবলৈ মেছেজটো দিলোঁ।\n\n*স্থিতি*: ${statusLabel || ''}\n*তাৰিখ*: ${targetDateStr || ''}\n*বুকিং নং*: ${bookingId}\n\nআশা কৰোঁ আপুনি সময়মতে দৰৱবোৰ খাই আছে আৰু আগতকৈ ভালে পাইছে।\nআহোঁতে অনুগ্ৰহ কৰি আগৰ প্ৰেছক্ৰিপশ্যন আৰু সকলো লেব ৰিপ'ৰ্ট লগত আনিব।\n\nতলৰ বুটামত টিপি আপোনাৰ সুবিধা অনুসৰি এটা সময় বাছি বুক কৰি ল'ব।\nকিবা সুধিবলগীয়া থাকিলে আমাক নিঃসংকোচে জনাব।\n\nআমি আপোনাক সহায় কৰিবলৈ সদায় আছোঁ। সুস্থ হৈ থাকক! 🙏`;
     }
     return `Namaskar ${name}, follow-up consultation reminder (${statusLabel || ''}).\nTarget Date: ${targetDateStr || ''}\nBooking ID: ${bookingId}`;
   }
