@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeWhatsAppPhone } from '../api/whatsapp/_lib/metaClient.js';
+import {
+  clearMetaTemplateCache,
+  normalizeWhatsAppPhone,
+  resolveTemplateLogText,
+  TEMPLATE_CACHE_COLLECTION,
+  TEMPLATE_CACHE_TTL_MS
+} from '../api/whatsapp/_lib/metaClient.js';
 import { handleBookingConfirmation } from '../api/whatsapp/booking-confirmation.js';
 import { handleFeedbackRequest } from '../api/whatsapp/feedback-request.js';
 import { handleProcessFeedbackQueue } from '../api/whatsapp/process-feedback-queue.js';
@@ -149,8 +155,8 @@ test('booking-confirmation sends once, logs, and is idempotent on repeat', async
   });
 
   let fetchCalls = 0;
-  const fetchImpl = async () => {
-    fetchCalls += 1;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/messages')) fetchCalls += 1;
     return {
       ok: true,
       status: 200,
@@ -208,8 +214,8 @@ test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en
     });
 
     let capturedBody = null;
-    const fetchImpl = async (_url, opts) => {
-      capturedBody = JSON.parse(opts.body);
+    const fetchImpl = async (url, opts) => {
+      if (String(url).endsWith('/messages')) capturedBody = JSON.parse(opts.body);
       return {
         ok: true,
         status: 200,
@@ -356,8 +362,10 @@ test('process-followup-reminders triggers for +1, 0, -1, -7 days, skips rebooked
   };
 
   const sentPayloads = [];
-  const fetchImpl = async (_url, opts) => {
-    sentPayloads.push(JSON.parse(opts.body));
+  const fetchImpl = async (url, opts) => {
+    if (String(url).endsWith('/messages')) {
+      sentPayloads.push(JSON.parse(opts.body));
+    }
     return {
       ok: true,
       status: 200,
@@ -441,8 +449,8 @@ test('booking-confirmation supports appointment_confirmation_1 in en_US', async 
     });
 
     let capturedBody = null;
-    const fetchImpl = async (_url, opts) => {
-      capturedBody = JSON.parse(opts.body);
+    const fetchImpl = async (url, opts) => {
+      if (String(url).endsWith('/messages')) capturedBody = JSON.parse(opts.body);
       return {
         ok: true,
         status: 200,
@@ -583,8 +591,8 @@ test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', asyn
     });
 
     let capturedBody = null;
-    const fetchImpl = async (_url, opts) => {
-      capturedBody = JSON.parse(opts.body);
+    const fetchImpl = async (url, opts) => {
+      if (String(url).endsWith('/messages')) capturedBody = JSON.parse(opts.body);
       return {
         ok: true,
         status: 200,
@@ -644,8 +652,8 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
     });
 
     let capturedBody = null;
-    const fetchImpl = async (_url, opts) => {
-      capturedBody = JSON.parse(opts.body);
+    const fetchImpl = async (url, opts) => {
+      if (String(url).endsWith('/messages')) capturedBody = JSON.parse(opts.body);
       return {
         ok: true,
         status: 200,
@@ -826,8 +834,8 @@ test('booking-confirmation honors nested clinicSettings.whatsappSelectedTemplate
       res,
       {
         db,
-        fetchImpl: async (_url, opts) => {
-          sent.push(JSON.parse(opts.body));
+        fetchImpl: async (url, opts) => {
+          if (String(url).endsWith('/messages')) sent.push(JSON.parse(opts.body));
           return {
             ok: true,
             status: 200,
@@ -844,6 +852,140 @@ test('booking-confirmation honors nested clinicSettings.whatsappSelectedTemplate
   } finally {
     if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+  }
+});
+
+test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firestore, refreshes on expiry, and falls back gracefully', async () => {
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  clearMetaTemplateCache();
+
+  const db = createMockDb();
+  const baseNow = Date.parse('2026-12-26T00:00:00.000Z');
+  let debugCalls = 0;
+  let templateCalls = 0;
+  let currentBody = 'Hello {{1}}, status {{2}}, date {{3}}, id {{4}}';
+  let shouldFailMeta = false;
+
+  const fetchImpl = async (url) => {
+    const s = String(url);
+    if (s.includes('/debug_token')) {
+      debugCalls += 1;
+      if (shouldFailMeta) return { ok: false, status: 401, async json() { return { error: { message: 'expired' } }; } };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            data: {
+              granular_scopes: [
+                { scope: 'whatsapp_business_management', target_ids: ['2696464920859628'] }
+              ]
+            }
+          };
+        }
+      };
+    }
+    if (s.includes('/message_templates')) {
+      templateCalls += 1;
+      if (shouldFailMeta) return { ok: false, status: 500, async json() { return { error: { message: 'meta down' } }; } };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            data: [
+              {
+                name: 'follow_up_as',
+                language: 'en',
+                status: 'APPROVED',
+                components: [{ type: 'BODY', text: currentBody }]
+              }
+            ]
+          };
+        }
+      };
+    }
+    throw new Error(`Unexpected URL: ${s}`);
+  };
+
+  try {
+    const apt = { id: 'BHH-1226-10001', patientName: 'Mukta' };
+
+    // 1. Concurrent cold-start calls deduplicate to 1 Meta fetch
+    const [t1, t2] = await Promise.all([
+      resolveTemplateLogText({
+        db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
+        statusLabel: 'আজি', targetDateStr: '2026-12-26', nowMs: baseNow
+      }),
+      resolveTemplateLogText({
+        db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
+        statusLabel: 'আজি', targetDateStr: '2026-12-26', nowMs: baseNow
+      })
+    ]);
+    assert.equal(t1, 'Hello Mukta, status আজি, date 2026-12-26, id BHH-1226-10001');
+    assert.equal(t2, t1);
+    assert.equal(debugCalls, 1);
+    assert.equal(templateCalls, 1);
+    assert.ok(db.store[TEMPLATE_CACHE_COLLECTION]['follow_up_as__en']);
+
+    // 2. Cold start (memory cleared) within 3 days hits Firestore cache with zero Meta calls
+    clearMetaTemplateCache();
+    currentBody = 'UPDATED {{1}} {{2}} {{3}} {{4}}';
+    const t3 = await resolveTemplateLogText({
+      db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
+      statusLabel: 'আজি', targetDateStr: '2026-12-26', nowMs: baseNow + TEMPLATE_CACHE_TTL_MS - 1000
+    });
+    assert.equal(t3, 'Hello Mukta, status আজি, date 2026-12-26, id BHH-1226-10001');
+    assert.equal(templateCalls, 1);
+
+    // 3. After 3 days, cache expires and fetches updated copy from Meta (using env WABA ID skips debug_token)
+    clearMetaTemplateCache();
+    process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = '2696464920859628';
+    const t4 = await resolveTemplateLogText({
+      db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
+      statusLabel: 'আজি', targetDateStr: '2026-12-29', nowMs: baseNow + TEMPLATE_CACHE_TTL_MS + 1000
+    });
+    assert.equal(t4, 'UPDATED Mukta আজি 2026-12-29 BHH-1226-10001');
+    assert.equal(debugCalls, 1);
+    assert.equal(templateCalls, 2);
+
+    // 4. If Meta fails after expiry, falls back to stale Firestore cache rather than throwing
+    clearMetaTemplateCache();
+    shouldFailMeta = true;
+    const t5 = await resolveTemplateLogText({
+      db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
+      statusLabel: 'আজি', targetDateStr: '2027-01-02', nowMs: baseNow + TEMPLATE_CACHE_TTL_MS * 3
+    });
+    assert.equal(t5, 'UPDATED Mukta আজি 2027-01-02 BHH-1226-10001');
+
+    // 5. If both Meta and cache are empty, falls back to parameter summary pointing to WhatsApp Suite
+    clearMetaTemplateCache();
+    const emptyDb = createMockDb();
+    const t6 = await resolveTemplateLogText({
+      db: emptyDb, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
+      statusLabel: 'আজি', targetDateStr: '2027-01-02', nowMs: baseNow
+    });
+    assert.equal(
+      t6,
+      [
+        'Unable to load "follow_up_as" from WhatsApp. Check actual message in WhatsApp Suite.',
+        '',
+        'Parameters:',
+        '{{1}} = "Mukta"',
+        '{{2}} = "আজি"',
+        '{{3}} = "2027-01-02"',
+        '{{4}} = "BHH-1226-10001"'
+      ].join('\n')
+    );
+  } finally {
+    clearMetaTemplateCache();
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
   }
 });
 

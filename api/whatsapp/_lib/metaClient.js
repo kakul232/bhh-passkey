@@ -3,6 +3,12 @@ import { randomInt } from 'node:crypto';
 const DEFAULT_GRAPH_VERSION = 'v21.0';
 const DEFAULT_DOCTOR_NAME = 'Dr Deep Jyoti Barman, BHMS, MD';
 const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+export const TEMPLATE_CACHE_COLLECTION = 'whatsapp_template_cache';
+export const TEMPLATE_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
+
+const templateMemoryCache = new Map();
+const inFlightTemplateFetches = new Map();
+let wabaIdMemoryCache = null;
 
 /**
  * Normalize an Indian or international phone number to WhatsApp Cloud API digits (e.g. 91XXXXXXXXXX).
@@ -518,21 +524,213 @@ export async function sendTextMessage({ to, text, fetchImpl = fetch }) {
   };
 }
 
+function toTemplateCacheDocId(templateName, languageCode) {
+  return `${String(templateName || '').trim()}__${String(languageCode || '').trim()}`
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .slice(0, 128);
+}
+
+function getTimeoutSignal(ms = 5000) {
+  return typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(ms) : undefined;
+}
+
 /**
- * Build a readable summary text of the actual template message sent to the patient,
- * stored in `whatsapp_logs.text` so WhatsApp Chat Inbox shows real message content
- * instead of just `Sent bhh_confirmation_as (BHH-...)`.
+ * Clear in-memory Meta template cache (used by unit tests).
  */
-export function buildTemplateLogText({
+export function clearMetaTemplateCache() {
+  templateMemoryCache.clear();
+  inFlightTemplateFetches.clear();
+  wabaIdMemoryCache = null;
+}
+
+/**
+ * Resolve WhatsApp Business Account (WABA) ID from env or Meta debug_token API.
+ */
+async function resolveWabaId({ accessToken, graphVersion, fetchImpl = fetch, nowMs = Date.now(), ttlMs = TEMPLATE_CACHE_TTL_MS }) {
+  const fromEnv = (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || process.env.WHATSAPP_WABA_ID || '').trim();
+  if (fromEnv) return fromEnv;
+
+  if (wabaIdMemoryCache && nowMs - wabaIdMemoryCache.fetchedAtMs < ttlMs) {
+    return wabaIdMemoryCache.wabaId;
+  }
+
+  try {
+    const res = await fetchImpl(
+      `https://graph.facebook.com/${graphVersion}/debug_token?input_token=${encodeURIComponent(accessToken)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: getTimeoutSignal(5000)
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return null;
+    const scopes = data?.data?.granular_scopes;
+    if (!Array.isArray(scopes)) return null;
+
+    const match = scopes.find((s) => s?.scope === 'whatsapp_business_management' && s?.target_ids?.length)
+      || scopes.find((s) => s?.scope === 'whatsapp_business_messaging' && s?.target_ids?.length);
+    const wabaId = match?.target_ids?.[0] ? String(match.target_ids[0]).trim() : '';
+    if (!wabaId) return null;
+
+    wabaIdMemoryCache = { wabaId, fetchedAtMs: nowMs };
+    return wabaId;
+  } catch (err) {
+    console.warn('Failed resolving WABA ID from Meta debug_token:', err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * Fetch a WhatsApp message template BODY text directly from Meta Graph API.
+ */
+async function fetchMetaTemplateBody({
+  templateName,
+  languageCode = '',
+  fetchImpl = fetch,
+  nowMs = Date.now(),
+  ttlMs = TEMPLATE_CACHE_TTL_MS
+}) {
+  const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  if (!accessToken || !templateName) return null;
+
+  const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || DEFAULT_GRAPH_VERSION).trim();
+  const wabaId = await resolveWabaId({ accessToken, graphVersion, fetchImpl, nowMs, ttlMs });
+  if (!wabaId) return null;
+
+  try {
+    const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}/message_templates`
+      + `?name=${encodeURIComponent(templateName)}&fields=name,language,status,components`;
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: getTimeoutSignal(5000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(data?.data) || data.data.length === 0) return null;
+
+    const exact = data.data.find(
+      (item) => item?.name === templateName && item?.language === languageCode
+    );
+    const fallback = data.data.find((item) => item?.name === templateName);
+    const entry = exact || fallback;
+    if (!entry || !Array.isArray(entry.components)) return null;
+
+    const bodyComp = entry.components.find(
+      (c) => String(c?.type || '').toUpperCase() === 'BODY' && typeof c?.text === 'string'
+    );
+    if (!bodyComp?.text) return null;
+
+    return {
+      bodyText: bodyComp.text,
+      language: entry.language || languageCode || null,
+      status: entry.status || null,
+      wabaId
+    };
+  } catch (err) {
+    console.warn(`Failed fetching Meta template "${templateName}":`, err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * Retrieve template BODY text with 3-day two-tier cache (in-memory + Firestore).
+ * Falls back to stale cached text if Meta API is temporarily unavailable.
+ */
+export async function getCachedMetaTemplateBody({
+  db = null,
+  templateName,
+  languageCode = '',
+  fetchImpl = fetch,
+  nowMs = Date.now(),
+  ttlMs = TEMPLATE_CACHE_TTL_MS
+} = {}) {
+  const cleanName = String(templateName || '').trim();
+  const cleanLang = String(languageCode || '').trim();
+  if (!cleanName) return null;
+
+  const cacheKey = toTemplateCacheDocId(cleanName, cleanLang);
+
+  // 1. In-memory cache (fast path for batch jobs)
+  const mem = templateMemoryCache.get(cacheKey);
+  if (mem?.bodyText && nowMs - mem.fetchedAtMs < ttlMs) {
+    return mem.bodyText;
+  }
+
+  // 2. Persistent Firestore cache (survives serverless cold starts for 3 days)
+  let staleBodyText = mem?.bodyText || null;
+  if (db?.collection) {
+    try {
+      const snap = await db.collection(TEMPLATE_CACHE_COLLECTION).doc(cacheKey).get();
+      if (snap?.exists) {
+        const cached = snap.data() || {};
+        const fetchedAtMs = Number(cached.fetchedAtMs || Date.parse(cached.fetchedAt || '') || 0);
+        if (typeof cached.bodyText === 'string' && cached.bodyText) {
+          staleBodyText = cached.bodyText;
+          if (fetchedAtMs > 0 && nowMs - fetchedAtMs < ttlMs) {
+            templateMemoryCache.set(cacheKey, { bodyText: cached.bodyText, fetchedAtMs });
+            return cached.bodyText;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Failed reading whatsapp_template_cache:', err?.message || err);
+    }
+  }
+
+  // 3. Deduplicate concurrent Meta API refreshes in the same process
+  if (inFlightTemplateFetches.has(cacheKey)) {
+    const result = await inFlightTemplateFetches.get(cacheKey);
+    return result || staleBodyText;
+  }
+
+  const refreshPromise = (async () => {
+    const fetched = await fetchMetaTemplateBody({
+      templateName: cleanName,
+      languageCode: cleanLang,
+      fetchImpl,
+      nowMs,
+      ttlMs
+    });
+    if (!fetched?.bodyText) return null;
+
+    templateMemoryCache.set(cacheKey, { bodyText: fetched.bodyText, fetchedAtMs: nowMs });
+    if (db?.collection) {
+      try {
+        await db.collection(TEMPLATE_CACHE_COLLECTION).doc(cacheKey).set({
+          templateName: cleanName,
+          languageCode: cleanLang,
+          metaLanguage: fetched.language,
+          status: fetched.status,
+          wabaId: fetched.wabaId,
+          bodyText: fetched.bodyText,
+          fetchedAt: new Date(nowMs).toISOString(),
+          fetchedAtMs: nowMs,
+          expiresAt: new Date(nowMs + ttlMs).toISOString()
+        }, { merge: true });
+      } catch (err) {
+        console.warn('Failed writing whatsapp_template_cache:', err?.message || err);
+      }
+    }
+
+    return fetched.bodyText;
+  })();
+
+  inFlightTemplateFetches.set(cacheKey, refreshPromise);
+  try {
+    const freshBodyText = await refreshPromise;
+    return freshBodyText || staleBodyText;
+  } finally {
+    inFlightTemplateFetches.delete(cacheKey);
+  }
+}
+
+function getTemplateLogParams({
   kind,
   apt = {},
-  languageCode = '',
-  templateName = '',
   statusLabel = '',
   targetDateStr = ''
 } = {}) {
-  const isAs = /^as\b|_as$/i.test(String(languageCode || '').trim())
-    || /_as$/i.test(String(templateName || '').trim());
   const name = String(apt.patientName || 'Patient').trim();
   const bookingId = String(apt.id || '').trim();
   const dateAndTime = [apt.date, apt.timeSlot]
@@ -541,28 +739,74 @@ export function buildTemplateLogText({
     .join(' at ');
 
   if (kind === 'booking') {
-    const visitType = formatVisitType(apt);
-    if (isAs) {
-      return `নমস্কাৰ ${name}, বৰ্মন হোমিঅ' হলত ডাঃ বৰ্মনৰ সৈতে আপোনাৰ পৰামৰ্শৰ সময় নিশ্চিত হ'ল।\n\nপৰামৰ্শৰ সময়: ${dateAndTime || 'Scheduled Slot'}\nধৰণ: ${visitType}\nবুকিং নং: ${bookingId}\n\n- অনুগ্ৰহ কৰি দিয়া সময়ৰ ৩০ মিনিট আগতে ক্লিনিকত উপস্থিত থাকিলে সুবিধা হ'ব।\n- কোনো অসুবিধা হ'লে বা সময় সলনি কৰিবলগীয়া থাকিলে আমাক নিঃসংকোচে জনাব।\n\nআপোনাৰ সুস্বাস্থ্য কামনা কৰিলোঁ। 🙏`;
-    }
-    return `Namaskar ${name}, your appointment at Barman Homoeo Hall is confirmed.\nDate & Time: ${dateAndTime || 'Scheduled Slot'}\nVisit Type: ${visitType}\nBooking ID: ${bookingId}`;
+    return [name, dateAndTime || 'Scheduled Slot', formatVisitType(apt), bookingId];
   }
-
   if (kind === 'feedback') {
-    if (isAs) {
-      return `নমস্কাৰ ${name}, আজি বৰ্মন হোমিঅ' হলত ডাঃ বৰ্মনৰ সৈতে আপোনাৰ পৰামৰ্শ সম্পূৰ্ণ হ'ল।\n\nবুকিং নং: ${bookingId}\nতাৰিখ আৰু সময়: ${dateAndTime || 'Scheduled Slot'}\n\nঅনুগ্ৰহ কৰি দিয়া নিয়ম অনুসৰি ঔষধবোৰ নিয়মীয়াকৈ ল'ব। আজিৰ পৰামৰ্শ কেনে পালে, সময় পালে তলৰ বুটামত টিপি আমাক জনালে বৰ ভাল লাগিব। কিবা বুজিবলৈ অসুবিধা হ'লে বা সুধিবলগীয়া থাকিলে নিশ্চয় জনাব।\n\nআপোনাৰ সুস্বাস্থ্য কামনা কৰিলোঁ। 🙏💐`;
-    }
-    return `Namaskar ${name}, thank you for visiting Barman Homoeo Hall (${dateAndTime || 'your recent visit'}).\nBooking ID: ${bookingId}\nShare your feedback and view your prescription using the link sent.`;
+    return [name, bookingId, dateAndTime || 'your recent visit'];
   }
-
   if (kind === 'followup') {
-    if (isAs) {
-      return `নমস্কাৰ ${name}, আপুনি ভালে আছেনে? বৰ্মন হোমিঅ' হলৰ পৰা আপোনাৰ পৰৱৰ্তী চেকআপৰ (Follow-up) কথা মনত পেলাই দিবলৈ মেছেজটো দিলোঁ।\n\n*স্থিতি*: ${statusLabel || ''}\n*তাৰিখ*: ${targetDateStr || ''}\n*বুকিং নং*: ${bookingId}\n\nআশা কৰোঁ আপুনি সময়মতে দৰৱবোৰ খাই আছে আৰু আগতকৈ ভালে পাইছে।\nআহোঁতে অনুগ্ৰহ কৰি আগৰ প্ৰেছক্ৰিপশ্যন আৰু সকলো লেব ৰিপ'ৰ্ট লগত আনিব।\n\nতলৰ বুটামত টিপি আপোনাৰ সুবিধা অনুসৰি এটা সময় বাছি বুক কৰি ল'ব।\nকিবা সুধিবলগীয়া থাকিলে আমাক নিঃসংকোচে জনাব।\n\nআমি আপোনাক সহায় কৰিবলৈ সদায় আছোঁ। সুস্থ হৈ থাকক! 🙏`;
+    return [name, String(statusLabel || ''), String(targetDateStr || ''), bookingId];
+  }
+  return [];
+}
+
+function renderTemplateBody(bodyText, params = []) {
+  if (!bodyText) return '';
+  return String(bodyText).replace(/\{\{(\d+)\}\}/g, (match, indexStr) => {
+    const idx = Number(indexStr) - 1;
+    if (idx >= 0 && idx < params.length && params[idx] !== undefined && params[idx] !== null) {
+      return String(params[idx]);
     }
-    return `Namaskar ${name}, follow-up consultation reminder (${statusLabel || ''}).\nTarget Date: ${targetDateStr || ''}\nBooking ID: ${bookingId}`;
+    return match;
+  });
+}
+
+/**
+ * Resolve readable template message text for `whatsapp_logs.text`, fetching the live
+ * template BODY from Meta Graph API (cached for 3 days in memory + Firestore) and
+ * falling back to `buildTemplateLogText()` when Meta is unavailable.
+ */
+export async function resolveTemplateLogText(options = {}) {
+  const {
+    db = null,
+    fetchImpl = fetch,
+    templateName = '',
+    languageCode = '',
+    nowMs = Date.now(),
+    ttlMs = TEMPLATE_CACHE_TTL_MS
+  } = options;
+
+  const cleanName = String(templateName || '').trim();
+  const cleanLang = String(languageCode || '').trim();
+  if (cleanName) {
+    const liveBody = await getCachedMetaTemplateBody({
+      db,
+      templateName: cleanName,
+      languageCode: cleanLang,
+      fetchImpl,
+      nowMs,
+      ttlMs
+    });
+    if (liveBody) {
+      return renderTemplateBody(liveBody, getTemplateLogParams(options));
+    }
   }
 
-  return '';
+  return buildTemplateLogText(options);
+}
+
+/**
+ * Fallback log text when a template cannot be loaded from Meta Graph API or cache.
+ * Avoids duplicating template copy in code by listing the exact positional parameters sent.
+ */
+export function buildTemplateLogText(options = {}) {
+  const cleanName = String(options.templateName || options.kind || 'unknown_template').trim();
+  const params = getTemplateLogParams(options);
+  const header = `Unable to load "${cleanName}" from WhatsApp. Check actual message in WhatsApp Suite.`;
+  if (params.length === 0) return header;
+
+  const lines = params.map((value, idx) => `{{${idx + 1}}} = ${JSON.stringify(String(value ?? ''))}`);
+  return `${header}\n\nParameters:\n${lines.join('\n')}`;
 }
 
 /**
