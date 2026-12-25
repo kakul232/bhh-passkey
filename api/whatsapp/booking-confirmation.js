@@ -91,6 +91,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
           fetchImpl,
           kind: 'booking',
           apt,
+          clinicSettings,
           languageCode,
           templateName
         }),

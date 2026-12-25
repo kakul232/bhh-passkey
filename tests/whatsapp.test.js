@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clearMetaTemplateCache,
+  formatClinicDate,
+  formatClinicDateTime,
+  formatClinicTime,
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
   TEMPLATE_CACHE_COLLECTION,
   TEMPLATE_CACHE_TTL_MS
 } from '../api/whatsapp/_lib/metaClient.js';
+import {
+  buildFollowupBucketMeta,
+  normalizeFollowupReminderDays
+} from '../api/whatsapp/_lib/followupRemindersHandler.js';
 import { handleBookingConfirmation } from '../api/whatsapp/booking-confirmation.js';
 import { handleFeedbackRequest } from '../api/whatsapp/feedback-request.js';
 import { handleProcessFeedbackQueue } from '../api/whatsapp/process-feedback-queue.js';
@@ -239,7 +246,7 @@ test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en
     assert.equal(capturedBody.template.components[0].type, 'header');
     assert.deepEqual(
       capturedBody.template.components[1].parameters.map((p) => p.text),
-      ['Test Patient', '2026-12-20 at 10:00 AM', 'In-Clinic', 'BHH-2026-00099']
+      ['Test Patient', '20/12/2026 at 10:00 AM', 'In-Clinic', 'BHH-2026-00099']
     );
     assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00099/9871229599');
   } finally {
@@ -476,7 +483,7 @@ test('booking-confirmation supports appointment_confirmation_1 in en_US', async 
     assert.match(capturedBody.template.components[0].parameters[0].image.link, /^https:\/\//);
     assert.deepEqual(
       capturedBody.template.components[1].parameters.map((p) => p.text),
-      ['Test Patient', '2026-12-22 at 10:00 AM', 'In-Clinic', 'BHH-2026-00110']
+      ['Test Patient', '22/12/2026 at 10:00 AM', 'In-Clinic', 'BHH-2026-00110']
     );
     assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00110/9871229599');
   } finally {
@@ -511,7 +518,7 @@ test('booking-confirmation respects whatsappOptIn: false', async () => {
   assert.equal(res.body.reason, 'opted_out');
 });
 
-test('feedback-request defers when delayed mode is active and sends in immediate mode', async () => {
+test('feedback-request sends immediately even if legacy delayed flag exists', async () => {
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
   process.env.WHATSAPP_TEMPLATES = JSON.stringify([
@@ -521,8 +528,7 @@ test('feedback-request defers when delayed mode is active and sends in immediate
   const db = createMockDb({
     clinic_config: {
       settings: {
-        whatsappAutoFeedbackEnabled: true,
-        whatsappFeedbackTimingMode: 'delayed'
+        whatsappAutoFeedbackEnabled: true
       }
     },
     appointments: {
@@ -536,15 +542,6 @@ test('feedback-request defers when delayed mode is active and sends in immediate
     }
   });
 
-  const resDeferred = createMockRes();
-  await handleFeedbackRequest(
-    { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00003' } },
-    resDeferred,
-    { db }
-  );
-  assert.equal(resDeferred.body.deferred, true);
-
-  db.store.clinic_config.settings.whatsappFeedbackTimingMode = 'immediate';
   const resSent = createMockRes();
   await handleFeedbackRequest(
     { method: 'POST', headers: {}, body: { bookingId: 'BHH-2026-00003' } },
@@ -575,7 +572,7 @@ test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', asyn
 
   try {
     const db = createMockDb({
-      clinic_config: { settings: { whatsappAutoFeedbackEnabled: true, whatsappFeedbackTimingMode: 'immediate' } },
+      clinic_config: { settings: { whatsappAutoFeedbackEnabled: true } },
       appointments: {
         'BHH-2026-00105': {
           id: 'BHH-2026-00105',
@@ -615,7 +612,7 @@ test('feedback-request supports 3-parameter bhh_visit_feedback_2 in en_US', asyn
     assert.equal(capturedBody.template.language.code, 'en_US');
     assert.deepEqual(
       capturedBody.template.components[0].parameters.map((p) => p.text),
-      ['Test Patient', 'BHH-2026-00105', '2026-12-20 at 10:30 AM']
+      ['Test Patient', 'BHH-2026-00105', '20/12/2026 at 10:30 AM']
     );
     assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00105^AbCdEf123456');
   } finally {
@@ -636,7 +633,7 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
 
   try {
     const db = createMockDb({
-      clinic_config: { settings: { whatsappAutoFeedbackEnabled: true, whatsappFeedbackTimingMode: 'immediate' } },
+      clinic_config: { settings: { whatsappAutoFeedbackEnabled: true } },
       appointments: {
         'BHH-2026-00111': {
           id: 'BHH-2026-00111',
@@ -677,7 +674,7 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
     assert.equal(capturedBody.template.components[0].type, 'body');
     assert.deepEqual(
       capturedBody.template.components[0].parameters.map((p) => p.text),
-      ['Test Patient', 'BHH-2026-00111', '2026-12-22 at 10:30 AM']
+      ['Test Patient', 'BHH-2026-00111', '22/12/2026 at 10:30 AM']
     );
     assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
   } finally {
@@ -688,7 +685,7 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
 
 
 
-test('process-feedback-queue only sends for appointments past delayMinutes', async () => {
+test('process-feedback-queue sends missed completed appointments immediately', async () => {
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
   process.env.WHATSAPP_TEMPLATES = JSON.stringify([
@@ -700,9 +697,7 @@ test('process-feedback-queue only sends for appointments past delayMinutes', asy
   const db = createMockDb({
     clinic_config: {
       settings: {
-        whatsappAutoFeedbackEnabled: true,
-        whatsappFeedbackTimingMode: 'delayed',
-        whatsappFeedbackDelayMinutes: 90
+        whatsappAutoFeedbackEnabled: true
       }
     },
     appointments: {
@@ -716,7 +711,7 @@ test('process-feedback-queue only sends for appointments past delayMinutes', asy
       },
       'BHH-2026-NEW': {
         id: 'BHH-2026-NEW',
-        patientName: 'Too Recent',
+        patientName: 'Also Ready',
         patientPhone: '9876543211',
         status: 'Completed',
         completedAt: '2026-12-16T09:30:00.000Z',
@@ -746,9 +741,9 @@ test('process-feedback-queue only sends for appointments past delayMinutes', asy
   );
 
   assert.equal(res.statusCode, 200);
-  assert.equal(res.body.sent, 1);
+  assert.equal(res.body.sent, 2);
   assert.ok(db.store.appointments['BHH-2026-OLD'].whatsappFeedbackSentAt);
-  assert.equal(db.store.appointments['BHH-2026-NEW'].whatsappFeedbackSentAt, undefined);
+  assert.ok(db.store.appointments['BHH-2026-NEW'].whatsappFeedbackSentAt);
 });
 
 test('webhook verifies Meta hub challenge and logs delivery statuses', async () => {
@@ -925,7 +920,7 @@ test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firest
         statusLabel: 'আজি', targetDateStr: '2026-12-26', nowMs: baseNow
       })
     ]);
-    assert.equal(t1, 'Hello Mukta, status আজি, date 2026-12-26, id BHH-1226-10001');
+    assert.equal(t1, 'Hello Mukta, status আজি, date 26/12/2026, id BHH-1226-10001');
     assert.equal(t2, t1);
     assert.equal(debugCalls, 1);
     assert.equal(templateCalls, 1);
@@ -938,7 +933,7 @@ test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firest
       db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
       statusLabel: 'আজি', targetDateStr: '2026-12-26', nowMs: baseNow + TEMPLATE_CACHE_TTL_MS - 1000
     });
-    assert.equal(t3, 'Hello Mukta, status আজি, date 2026-12-26, id BHH-1226-10001');
+    assert.equal(t3, 'Hello Mukta, status আজি, date 26/12/2026, id BHH-1226-10001');
     assert.equal(templateCalls, 1);
 
     // 3. After 3 days, cache expires and fetches updated copy from Meta (using env WABA ID skips debug_token)
@@ -948,7 +943,7 @@ test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firest
       db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
       statusLabel: 'আজি', targetDateStr: '2026-12-29', nowMs: baseNow + TEMPLATE_CACHE_TTL_MS + 1000
     });
-    assert.equal(t4, 'UPDATED Mukta আজি 2026-12-29 BHH-1226-10001');
+    assert.equal(t4, 'UPDATED Mukta আজি 29/12/2026 BHH-1226-10001');
     assert.equal(debugCalls, 1);
     assert.equal(templateCalls, 2);
 
@@ -959,7 +954,7 @@ test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firest
       db, fetchImpl, kind: 'followup', apt, templateName: 'follow_up_as', languageCode: 'en',
       statusLabel: 'আজি', targetDateStr: '2027-01-02', nowMs: baseNow + TEMPLATE_CACHE_TTL_MS * 3
     });
-    assert.equal(t5, 'UPDATED Mukta আজি 2027-01-02 BHH-1226-10001');
+    assert.equal(t5, 'UPDATED Mukta আজি 02/01/2027 BHH-1226-10001');
 
     // 5. If both Meta and cache are empty, falls back to parameter summary pointing to WhatsApp Suite
     clearMetaTemplateCache();
@@ -976,7 +971,7 @@ test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firest
         'Parameters:',
         '{{1}} = "Mukta"',
         '{{2}} = "আজি"',
-        '{{3}} = "2027-01-02"',
+        '{{3}} = "02/01/2027"',
         '{{4}} = "BHH-1226-10001"'
       ].join('\n')
     );
@@ -987,6 +982,168 @@ test('resolveTemplateLogText fetches from Meta, caches 3 days in memory & Firest
     if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
     else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
   }
+});
+
+test('process-followup-reminders honors custom whatsappFollowupReminderDays and skips empty array', async () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_CRON_SECRET = 'cron-secret-custom';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'followup', template: 'follow_up_as', lang: 'en' }
+  ]);
+
+  assert.deepEqual(normalizeFollowupReminderDays(undefined), [1, 0, -1, -7]);
+  assert.deepEqual(normalizeFollowupReminderDays([0, -3, 2, -3, 999, 'bad', -999, 1.5]), [2, 0, -3]);
+  assert.deepEqual(normalizeFollowupReminderDays([]), []);
+  assert.equal(buildFollowupBucketMeta(2).key, 'due_in_2d');
+  assert.equal(buildFollowupBucketMeta(-3).key, 'overdue_3d');
+  assert.equal(buildFollowupBucketMeta(-7).key, 'overdue_7d');
+
+  const fixedNow = new Date('2026-12-22T04:30:00.000Z'); // 10:00 AM IST
+  const appointments = {
+    'BHH-C-PLUS2': {
+      id: 'BHH-C-PLUS2',
+      patientName: 'Plus 2 Patient',
+      patientPhone: '9100000001',
+      date: '2026-12-17', // +7 = 2026-12-24 (+2 days remaining)
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-C-ZERO': {
+      id: 'BHH-C-ZERO',
+      patientName: 'Today Patient',
+      patientPhone: '9100000002',
+      date: '2026-12-15', // +7 = 2026-12-22 (0 days remaining)
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-C-MIN3': {
+      id: 'BHH-C-MIN3',
+      patientName: 'Overdue 3d Patient',
+      patientPhone: '9100000003',
+      date: '2026-12-12', // +7 = 2026-12-19 (-3 days remaining)
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    },
+    'BHH-C-PLUS1-SKIP': {
+      id: 'BHH-C-PLUS1-SKIP',
+      patientName: 'Default Plus 1 Skipped',
+      patientPhone: '9100000004',
+      date: '2026-12-16', // +7 = 2026-12-23 (+1 day remaining - NOT in [2, 0, -3])
+      status: 'Completed',
+      prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+    }
+  };
+
+  const baseDb = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoFollowupEnabled: true,
+        whatsappFollowupReminderDays: [2, 0, -3]
+      }
+    },
+    appointments
+  });
+
+  const origCollection = baseDb.collection.bind(baseDb);
+  baseDb.collection = (name) => {
+    const col = origCollection(name);
+    if (name === 'appointments') {
+      col.get = async () => ({
+        docs: Object.entries(baseDb.store.appointments).map(([id, data]) => ({
+          id,
+          data: () => data,
+          ref: {
+            async update(patch) {
+              const target = baseDb.store.appointments[id];
+              for (const [k, v] of Object.entries(patch)) {
+                if (k.startsWith('whatsappFollowupRemindersSent.')) {
+                  const key = k.split('.')[1];
+                  target.whatsappFollowupRemindersSent = {
+                    ...(target.whatsappFollowupRemindersSent || {}),
+                    [key]: v
+                  };
+                } else {
+                  target[k] = v;
+                }
+              }
+            }
+          }
+        }))
+      });
+    }
+    return col;
+  };
+
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('/messages')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { messages: [{ id: `wamid.custom.${Math.random()}` }] }; }
+      };
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  };
+
+  try {
+    const res = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-secret-custom' },
+        body: { job: 'followup' }
+      },
+      res,
+      { db: baseDb, fetchImpl, now: fixedNow }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body.configuredDays, [2, 0, -3]);
+    assert.equal(res.body.sent, 3);
+    assert.ok(baseDb.store.appointments['BHH-C-PLUS2'].whatsappFollowupRemindersSent.due_in_2d);
+    assert.ok(baseDb.store.appointments['BHH-C-ZERO'].whatsappFollowupRemindersSent.due_today);
+    assert.ok(baseDb.store.appointments['BHH-C-MIN3'].whatsappFollowupRemindersSent.overdue_3d);
+    assert.equal(baseDb.store.appointments['BHH-C-PLUS1-SKIP'].whatsappFollowupRemindersSent, undefined);
+
+    // Explicit empty schedule skips cleanly
+    baseDb.store.clinic_config.settings.whatsappFollowupReminderDays = [];
+    const resEmpty = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-secret-custom' },
+        body: { job: 'followup' }
+      },
+      resEmpty,
+      { db: baseDb, fetchImpl, now: fixedNow }
+    );
+    assert.equal(resEmpty.statusCode, 200);
+    assert.equal(resEmpty.body.skipped, true);
+    assert.equal(resEmpty.body.reason, 'no_reminder_days_configured');
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
+  }
+});
+
+test('formatClinicDate and formatClinicTime honor all clinicSettings date/time formats', () => {
+  assert.equal(formatClinicDate('2026-12-26', { dateFormat: 'DD/MM/YYYY' }), '26/12/2026');
+  assert.equal(formatClinicDate('2026-12-26', { dateFormat: 'DD MMM YYYY' }), '26 Dec 2026');
+  assert.equal(formatClinicDate('2026-12-26', { dateFormat: 'YYYY-MM-DD' }), '2026-12-26');
+  assert.equal(formatClinicDate('2026-12-26', { dateFormat: 'MM/DD/YYYY' }), '12/26/2026');
+  assert.equal(formatClinicDate('2026-12-26', { dateFormat: 'Weekday, DD MMM YYYY' }), 'Saturday, 26 Dec 2026');
+  assert.equal(formatClinicTime('02:30 PM', { timeFormat: '12h' }), '02:30 PM');
+  assert.equal(formatClinicTime('02:30 PM', { timeFormat: '24h' }), '14:30');
+  assert.equal(formatClinicTime('14:30', { timeFormat: '12h' }), '02:30 PM');
+  assert.equal(
+    formatClinicDateTime('2026-12-26', '02:30 PM', { dateFormat: 'DD MMM YYYY', timeFormat: '24h' }),
+    '26 Dec 2026 at 14:30'
+  );
 });
 
 

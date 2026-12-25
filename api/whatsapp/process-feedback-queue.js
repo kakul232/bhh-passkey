@@ -167,11 +167,7 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
     }
 
-    const isDelayed = clinicSettings.whatsappFeedbackTimingMode === 'delayed';
-    const delayMinutes = isDelayed
-      ? Math.max(1, Number(clinicSettings.whatsappFeedbackDelayMinutes) || 90)
-      : 0;
-    const cutoffIso = new Date(nowMs - delayMinutes * 60_000).toISOString();
+    const cutoffIso = new Date(nowMs).toISOString();
 
     const snapshot = await db
       .collection('appointments')
@@ -204,7 +200,7 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
         clinicSettings,
         apt.preferredLang
       );
-      const components = buildFeedbackComponents(apt, rxShareToken);
+      const components = buildFeedbackComponents(apt, rxShareToken, '', clinicSettings);
 
       let primaryMessageId = null;
       let anySuccess = false;
@@ -230,6 +226,7 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
             fetchImpl,
             kind: 'feedback',
             apt,
+            clinicSettings,
             languageCode,
             templateName
           }),
@@ -263,7 +260,6 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
     return res.status(200).json({
       ok: true,
       cutoffIso,
-      delayMinutes,
       processed: snapshot.docs.length,
       sent,
       skipped,

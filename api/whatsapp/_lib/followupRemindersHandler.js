@@ -13,12 +13,71 @@ import {
 
 const ACTIVE_STATUSES = new Set(['Confirmed', 'In Waiting', 'Consulting']);
 
+export const DEFAULT_FOLLOWUP_REMINDER_DAYS = [1, 0, -1, -7];
+export const MIN_FOLLOWUP_REMINDER_DAY = -90;
+export const MAX_FOLLOWUP_REMINDER_DAY = 90;
+
 export const FOLLOWUP_TRIGGER_BUCKETS = {
   1: { key: 'due_tomorrow', label: 'অহাকালি (আগন্তুক ১ দিন)' },
   0: { key: 'due_today', label: 'আজি' },
   '-1': { key: 'overdue_1d', label: "১ দিন উকলি গ'ল" },
   '-7': { key: 'overdue_7d', label: "৭ দিন উকলি গ'ল" }
 };
+
+const ASSAMESE_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
+
+function toAssameseDigits(n) {
+  return String(Math.abs(Math.trunc(Number(n) || 0)))
+    .replace(/\d/g, (d) => ASSAMESE_DIGITS[Number(d)]);
+}
+
+/**
+ * Normalizes doctor-configured follow-up reminder day offsets (`daysRemaining`).
+ * Positive = days before due date, 0 = due today, negative = days overdue.
+ * Falls back to DEFAULT_FOLLOWUP_REMINDER_DAYS only when `raw` is not an array.
+ */
+export function normalizeFollowupReminderDays(raw) {
+  if (!Array.isArray(raw)) return [...DEFAULT_FOLLOWUP_REMINDER_DAYS];
+  const unique = new Set();
+  for (const item of raw) {
+    const n = Number(item);
+    if (!Number.isInteger(n)) continue;
+    if (n < MIN_FOLLOWUP_REMINDER_DAY || n > MAX_FOLLOWUP_REMINDER_DAY) continue;
+    unique.add(n);
+  }
+  return Array.from(unique).sort((a, b) => b - a);
+}
+
+/**
+ * Returns { key, label } for any `daysRemaining` offset while preserving legacy keys.
+ */
+export function buildFollowupBucketMeta(daysRemaining) {
+  const existing = FOLLOWUP_TRIGGER_BUCKETS[String(daysRemaining)];
+  if (existing) return existing;
+  if (daysRemaining > 1) {
+    return {
+      key: `due_in_${daysRemaining}d`,
+      label: `আগন্তুক ${toAssameseDigits(daysRemaining)} দিন`
+    };
+  }
+  const overdue = Math.abs(daysRemaining);
+  return {
+    key: `overdue_${overdue}d`,
+    label: `${toAssameseDigits(overdue)} দিন উকলি গ'ল`
+  };
+}
+
+/**
+ * Builds a Map<string, { key, label }> for configured follow-up reminder days.
+ */
+export function resolveFollowupTriggerBuckets(rawDays) {
+  const days = normalizeFollowupReminderDays(rawDays);
+  const map = new Map();
+  for (const d of days) {
+    map.set(String(d), buildFollowupBucketMeta(d));
+  }
+  return { days, map };
+}
 
 function convertDurationToDays(val, unit = 'weeks') {
   const num = Number(val);
@@ -110,6 +169,18 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'disabled_in_settings' });
     }
 
+    const { days: configuredDays, map: triggerBuckets } = resolveFollowupTriggerBuckets(
+      clinicSettings.whatsappFollowupReminderDays
+    );
+    if (configuredDays.length === 0) {
+      return res.status(200).json({
+        ok: true,
+        skipped: true,
+        reason: 'no_reminder_days_configured',
+        configuredDays: []
+      });
+    }
+
     const snap = await db.collection('appointments').get();
     const byPhone = new Map();
 
@@ -156,7 +227,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       const info = calculateFollowUpTargetServer(latestApt, todayIst);
       if (!info) continue;
 
-      const bucket = FOLLOWUP_TRIGGER_BUCKETS[String(info.daysRemaining)];
+      const bucket = triggerBuckets.get(String(info.daysRemaining));
       if (!bucket) continue;
 
       matched += 1;
@@ -215,7 +286,8 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
           latestApt,
           bucket.label,
           info.targetDateStr,
-          rxShareToken
+          rxShareToken,
+          clinicSettings
         );
 
         let anySuccess = false;
@@ -242,6 +314,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
               fetchImpl,
               kind: 'followup',
               apt: latestApt,
+              clinicSettings,
               languageCode,
               templateName,
               statusLabel: bucket.label,
@@ -277,6 +350,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       ok: true,
       job: 'followup',
       todayIst,
+      configuredDays,
       dryRun,
       matched,
       sent,

@@ -35,10 +35,6 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
     }
 
-    if (clinicSettings.whatsappFeedbackTimingMode === 'delayed') {
-      return res.status(200).json({ ok: true, deferred: true, reason: 'delayed_mode' });
-    }
-
     const aptRef = db.collection('appointments').doc(bookingId);
     const aptSnap = await aptRef.get();
     if (!aptSnap.exists) {
@@ -67,7 +63,7 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildFeedbackComponents(apt, rxShareToken);
+    const components = buildFeedbackComponents(apt, rxShareToken, '', clinicSettings);
 
     const results = [];
     for (const { templateName, languageCode } of targets) {
@@ -91,6 +87,7 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
           fetchImpl,
           kind: 'feedback',
           apt,
+          clinicSettings,
           languageCode,
           templateName
         }),

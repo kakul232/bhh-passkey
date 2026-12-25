@@ -3,6 +3,8 @@ import { randomInt } from 'node:crypto';
 const DEFAULT_GRAPH_VERSION = 'v21.0';
 const DEFAULT_DOCTOR_NAME = 'Dr Deep Jyoti Barman, BHMS, MD';
 const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const MONTH_NAMES_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DAY_NAMES_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export const TEMPLATE_CACHE_COLLECTION = 'whatsapp_template_cache';
 export const TEMPLATE_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
 
@@ -134,19 +136,98 @@ export function formatVisitType(apt = {}) {
 }
 
 /**
+ * Format an ISO date (YYYY-MM-DD) using clinicSettings.dateFormat (timezone-safe UTC math).
+ * Matches homeo/src/utils/dateUtils.js formatDate().
+ */
+export function formatClinicDate(dateInput, clinicSettings = {}) {
+  const raw = String(dateInput || '').trim();
+  if (!raw) return '';
+
+  const isoMatch = raw.split('T')[0].match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  let d;
+  if (isoMatch) {
+    d = new Date(Date.UTC(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3])));
+  } else {
+    d = new Date(raw);
+  }
+  if (Number.isNaN(d.getTime())) return raw;
+
+  const fmt = String(clinicSettings?.dateFormat || 'DD/MM/YYYY').trim();
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const year = d.getUTCFullYear();
+
+  switch (fmt) {
+    case 'DD/MM/YYYY':
+      return `${day}/${month}/${year}`;
+    case 'DD MMM YYYY':
+      return `${day} ${MONTH_NAMES_SHORT[d.getUTCMonth()]} ${year}`;
+    case 'YYYY-MM-DD':
+      return `${year}-${month}-${day}`;
+    case 'MM/DD/YYYY':
+      return `${month}/${day}/${year}`;
+    case 'Weekday, DD MMM YYYY':
+      return `${DAY_NAMES_FULL[d.getUTCDay()]}, ${day} ${MONTH_NAMES_SHORT[d.getUTCMonth()]} ${year}`;
+    default:
+      return `${day}/${month}/${year}`;
+  }
+}
+
+/**
+ * Format a time slot string using clinicSettings.timeFormat ('12h' | '24h').
+ */
+export function formatClinicTime(timeStr, clinicSettings = {}) {
+  const raw = String(timeStr || '').trim();
+  if (!raw) return '';
+
+  const fmt = String(clinicSettings?.timeFormat || '12h').trim().toLowerCase();
+  const m12 = raw.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  const m24 = raw.match(/^(\d{1,2}):(\d{2})$/);
+
+  let h;
+  let m;
+  if (m12) {
+    h = Number(m12[1]);
+    m = Number(m12[2]);
+    const isPm = m12[3].toUpperCase() === 'PM';
+    if (h === 12) h = 0;
+    if (isPm) h += 12;
+  } else if (m24) {
+    h = Number(m24[1]);
+    m = Number(m24[2]);
+  } else {
+    return raw;
+  }
+
+  if (h < 0 || h > 23 || m < 0 || m > 59) return raw;
+  if (fmt === '24h') {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+  const period = h >= 12 ? 'PM' : 'AM';
+  const displayH = h % 12 === 0 ? 12 : h % 12;
+  return `${String(displayH).padStart(2, '0')}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+/**
+ * Format appointment date + time slot using clinicSettings.dateFormat and timeFormat.
+ */
+export function formatClinicDateTime(dateInput, timeStr, clinicSettings = {}) {
+  const formattedDate = formatClinicDate(dateInput, clinicSettings);
+  const formattedTime = formatClinicTime(timeStr, clinicSettings);
+  return [formattedDate, formattedTime].filter(Boolean).join(' at ');
+}
+
+/**
  * Build Meta template components for booking confirmation.
  */
-export function buildBookingConfirmationComponents(apt, _clinicSettings = {}, templateName = '') {
+export function buildBookingConfirmationComponents(apt, clinicSettings = {}, templateName = '') {
   const resolvedTemplate = String(templateName || process.env.WHATSAPP_BOOKING_TEMPLATE || '').trim();
   const bookingId = String(apt.id || '').trim();
   const phone10 = normalizeWhatsAppPhone(apt.patientPhone).slice(-10);
   const passButtonParam = phone10.length === 10
     ? `${encodeURIComponent(bookingId)}/${encodeURIComponent(phone10)}`
     : encodeURIComponent(bookingId);
-  const dateAndTime = [apt.date, apt.timeSlot]
-    .map((v) => String(v || '').trim())
-    .filter(Boolean)
-    .join(' at ');
+  const dateAndTime = formatClinicDateTime(apt.date, apt.timeSlot, clinicSettings);
 
   const headerImageUrl = (
     process.env.WHATSAPP_BOOKING_HEADER_IMAGE_URL ||
@@ -192,14 +273,11 @@ export function buildBookingConfirmationComponents(apt, _clinicSettings = {}, te
 /**
  * Build Meta template components for post-visit feedback & follow-up link.
  */
-export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
+export function buildFeedbackComponents(apt, rxShareToken, templateName = '', clinicSettings = {}) {
   const resolvedTemplate = String(templateName || process.env.WHATSAPP_FEEDBACK_TEMPLATE || '').trim();
   const bookingId = String(apt.id || '').trim();
   const feedbackButtonParam = `${encodeURIComponent(bookingId)}^${encodeURIComponent(rxShareToken)}`;
-  const visitDateTime = [apt.date, apt.timeSlot]
-    .map((v) => String(v || '').trim())
-    .filter(Boolean)
-    .join(' at ');
+  const visitDateTime = formatClinicDateTime(apt.date, apt.timeSlot, clinicSettings);
   const headerImageUrl = (
     process.env.WHATSAPP_FEEDBACK_HEADER_IMAGE_URL ||
     process.env.WHATSAPP_HEADER_IMAGE_URL ||
@@ -241,8 +319,9 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '') {
  * Build Meta template components for daily follow-up reminder (`bhh_followup_as`).
  * URL button opens /booking pre-selected as Follow-up with previous Booking ID (no token/PHI in URL).
  */
-export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr, rxShareToken = '') {
+export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr, rxShareToken = '', clinicSettings = {}) {
   const bookingId = String(apt.id || '').trim();
+  const formattedTargetDate = formatClinicDate(targetDateStr, clinicSettings);
   const urlSuffix = `?type=followup&caseId=${encodeURIComponent(bookingId)}`;
   const feedbackToken = String(rxShareToken || apt.rxShareToken || '').trim();
   const feedbackUrlSuffix = feedbackToken
@@ -272,7 +351,7 @@ export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr,
       parameters: [
         { type: 'text', text: String(apt.patientName || 'Patient').trim() },
         { type: 'text', text: String(statusLabel || '').trim() },
-        { type: 'text', text: String(targetDateStr || '').trim() },
+        { type: 'text', text: formattedTargetDate },
         { type: 'text', text: bookingId }
       ]
     },
@@ -728,15 +807,13 @@ export async function getCachedMetaTemplateBody({
 function getTemplateLogParams({
   kind,
   apt = {},
+  clinicSettings = {},
   statusLabel = '',
   targetDateStr = ''
 } = {}) {
   const name = String(apt.patientName || 'Patient').trim();
   const bookingId = String(apt.id || '').trim();
-  const dateAndTime = [apt.date, apt.timeSlot]
-    .map((v) => String(v || '').trim())
-    .filter(Boolean)
-    .join(' at ');
+  const dateAndTime = formatClinicDateTime(apt.date, apt.timeSlot, clinicSettings);
 
   if (kind === 'booking') {
     return [name, dateAndTime || 'Scheduled Slot', formatVisitType(apt), bookingId];
@@ -745,7 +822,7 @@ function getTemplateLogParams({
     return [name, bookingId, dateAndTime || 'your recent visit'];
   }
   if (kind === 'followup') {
-    return [name, String(statusLabel || ''), String(targetDateStr || ''), bookingId];
+    return [name, String(statusLabel || ''), formatClinicDate(targetDateStr, clinicSettings), bookingId];
   }
   return [];
 }
