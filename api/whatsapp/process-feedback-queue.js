@@ -9,6 +9,7 @@ import {
 import {
   buildFeedbackComponents,
   ensureRxShareToken,
+  fetchMetaPricingAnalytics,
   getClinicSettings,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
@@ -39,6 +40,37 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
   if (handleCors(req, res)) return;
   if (req.method !== 'POST' && req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // Authenticated doctor pricing analytics (Meta pricing_analytics volume + INR cost)
+  if (req.method === 'GET' && req.query?.action === 'pricing-analytics') {
+    try {
+      const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
+      const decoded = await verifyFn(req);
+      if (!decoded?.email || !isAuthorizedDoctorEmail(decoded.email)) {
+        return res.status(403).json({ ok: false, error: 'Authorized doctor account required.' });
+      }
+
+      const fetchImpl = deps.fetchImpl || fetch;
+      const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+      const result = await fetchMetaPricingAnalytics({
+        days: req.query?.days,
+        fetchImpl,
+        nowMs
+      });
+
+      if (!result.ok) {
+        return res.status(result.status || 502).json({
+          ok: false,
+          error: result.error || 'Could not fetch Meta pricing analytics.'
+        });
+      }
+
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      return res.status(200).json(result);
+    } catch (err) {
+      return sendError(res, err, 'Could not fetch Meta pricing analytics.');
+    }
   }
 
   // Authenticated doctor media proxy for inbound WhatsApp stickers/images/audio/video/documents

@@ -492,6 +492,139 @@ export async function ensureRxShareToken(db, apt) {
 }
 
 /**
+ * Fetch Meta WABA pricing_analytics (delivered volume + approximate cost in account currency).
+ * Requires WHATSAPP_ACCESS_TOKEN with whatsapp_business_management and a resolvable WABA ID.
+ */
+export async function fetchMetaPricingAnalytics({
+  days = 30,
+  fetchImpl = fetch,
+  nowMs = Date.now()
+} = {}) {
+  const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  if (!accessToken) {
+    return { ok: false, status: 503, error: 'WhatsApp access token is not configured.' };
+  }
+
+  const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || DEFAULT_GRAPH_VERSION).trim();
+  const wabaId = await resolveWabaId({ accessToken, graphVersion, fetchImpl, nowMs });
+  if (!wabaId) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'WHATSAPP_BUSINESS_ACCOUNT_ID is required to fetch Meta pricing analytics.'
+    };
+  }
+
+  const clampedDays = Math.min(365, Math.max(1, Math.round(Number(days) || 30)));
+  const endUnix = Math.floor(nowMs / 1000);
+  const startUnix = endUnix - clampedDays * 24 * 60 * 60;
+
+  // Single quotes inside metric_types/dimensions are required by Meta Graph API dot-syntax
+  const fields = `currency,pricing_analytics.start(${startUnix}).end(${endUnix}).granularity(DAILY).metric_types(['VOLUME','COST']).dimensions(['PRICING_CATEGORY','COUNTRY','PRICING_TYPE'])`;
+  const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}?fields=${fields}`;
+
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: getTimeoutSignal(8000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status === 401 || res.status === 403 ? res.status : 502,
+        error: data?.error?.message || `Meta pricing_analytics error (${res.status})`
+      };
+    }
+
+    const currency = String(data?.currency || 'INR').trim().toUpperCase();
+    const rawPoints = [];
+    for (const block of Array.isArray(data?.pricing_analytics?.data) ? data.pricing_analytics.data : []) {
+      for (const pt of Array.isArray(block?.data_points) ? block.data_points : []) {
+        rawPoints.push(pt);
+      }
+    }
+
+    const categoryMap = new Map();
+    const dailyMap = new Map();
+    let totalVolume = 0;
+    let totalCost = 0;
+    let billableVolume = 0;
+
+    for (const pt of rawPoints) {
+      const volume = Number(pt?.volume) || 0;
+      const cost = Number(pt?.cost) || 0;
+      const category = String(pt?.pricing_category || 'UNKNOWN').toUpperCase();
+      const pricingType = String(pt?.pricing_type || 'REGULAR').toUpperCase();
+      const country = String(pt?.country || '').toUpperCase();
+
+      totalVolume += volume;
+      totalCost += cost;
+      if (cost > 0 || pricingType === 'REGULAR') {
+        billableVolume += volume;
+      }
+
+      const catKey = `${category}__${pricingType}__${country}`;
+      const catEntry = categoryMap.get(catKey) || { category, pricingType, country, volume: 0, cost: 0 };
+      catEntry.volume += volume;
+      catEntry.cost += cost;
+      categoryMap.set(catKey, catEntry);
+
+      const startSec = Number(pt?.start);
+      if (Number.isFinite(startSec) && startSec > 0) {
+        const dateIso = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Kolkata',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit'
+        }).format(new Date(startSec * 1000));
+        const dayEntry = dailyMap.get(dateIso) || { date: dateIso, volume: 0, cost: 0 };
+        dayEntry.volume += volume;
+        dayEntry.cost += cost;
+        dailyMap.set(dateIso, dayEntry);
+      }
+    }
+
+    const categories = Array.from(categoryMap.values())
+      .map((entry) => ({
+        ...entry,
+        cost: Number(entry.cost.toFixed(4)),
+        ratePerMsg: entry.volume > 0 ? Number((entry.cost / entry.volume).toFixed(4)) : 0
+      }))
+      .sort((a, b) => (b.cost - a.cost) || (b.volume - a.volume));
+
+    const daily = Array.from(dailyMap.values())
+      .map((entry) => ({ ...entry, cost: Number(entry.cost.toFixed(4)) }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    const roundedTotalCost = Number(totalCost.toFixed(4));
+    const totalCostWithGst = Number((roundedTotalCost * 1.18).toFixed(4));
+
+    return {
+      ok: true,
+      currency,
+      days: clampedDays,
+      startUnix,
+      endUnix,
+      totalVolume,
+      billableVolume,
+      freeVolume: Math.max(0, totalVolume - billableVolume),
+      totalCost: roundedTotalCost,
+      totalCostWithGst,
+      categories,
+      daily
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: err?.message || 'Failed contacting Meta pricing_analytics API.'
+    };
+  }
+}
+
+/**
  * Send a WhatsApp template message via Meta Graph API.
  */
 export async function sendTemplateMessage({

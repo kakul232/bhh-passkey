@@ -1146,4 +1146,82 @@ test('formatClinicDate and formatClinicTime honor all clinicSettings date/time f
   );
 });
 
+test('process-feedback-queue GET ?action=pricing-analytics enforces doctor auth and aggregates Meta costs', async () => {
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevDr = process.env.DR_EMAIL_ID;
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = '2696464920859628';
+  process.env.DR_EMAIL_ID = "['dr.barmanhomeohall@gmail.com']";
+
+  try {
+    // Non-doctor denied
+    const resDenied = createMockRes();
+    await handleProcessFeedbackQueue(
+      { method: 'GET', headers: {}, query: { action: 'pricing-analytics', days: '30' } },
+      resDenied,
+      { verifyBearerToken: async () => ({ email: 'someone@example.com' }) }
+    );
+    assert.equal(resDenied.statusCode, 403);
+
+    // Doctor succeeds and aggregates categories & rates
+    let capturedUrl = '';
+    const fetchImpl = async (url) => {
+      capturedUrl = String(url);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            id: '2696464920859628',
+            currency: 'INR',
+            pricing_analytics: {
+              data: [
+                {
+                  data_points: [
+                    { start: 1798050600, end: 1798137000, country: 'IN', pricing_type: 'REGULAR', pricing_category: 'UTILITY', volume: 100, cost: 11.5 },
+                    { start: 1798050600, end: 1798137000, country: 'IN', pricing_type: 'REGULAR', pricing_category: 'AUTHENTICATION', volume: 2, cost: 0.23 },
+                    { start: 1798050600, end: 1798137000, country: 'IN', pricing_type: 'FREE_CUSTOMER_SERVICE', pricing_category: 'SERVICE', volume: 12, cost: 0 }
+                  ]
+                }
+              ]
+            }
+          };
+        }
+      };
+    };
+
+    const resOk = createMockRes();
+    await handleProcessFeedbackQueue(
+      { method: 'GET', headers: {}, query: { action: 'pricing-analytics', days: '30' } },
+      resOk,
+      {
+        verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }),
+        fetchImpl,
+        nowMs: Date.parse('2026-12-26T00:00:00.000Z')
+      }
+    );
+
+    assert.equal(resOk.statusCode, 200);
+    assert.ok(capturedUrl.includes("metric_types(['VOLUME','COST'])"));
+    assert.equal(resOk.body.currency, 'INR');
+    assert.equal(resOk.body.totalVolume, 114);
+    assert.equal(resOk.body.billableVolume, 102);
+    assert.equal(resOk.body.freeVolume, 12);
+    assert.equal(resOk.body.totalCost, 11.73);
+    assert.equal(resOk.body.totalCostWithGst, Number((11.73 * 1.18).toFixed(4)));
+    assert.equal(resOk.body.categories[0].category, 'UTILITY');
+    assert.equal(resOk.body.categories[0].ratePerMsg, 0.115);
+    assert.equal(resOk.body.categories[2].category, 'SERVICE');
+    assert.equal(resOk.body.categories[2].ratePerMsg, 0);
+  } finally {
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
+    else process.env.DR_EMAIL_ID = prevDr;
+  }
+});
+
 
