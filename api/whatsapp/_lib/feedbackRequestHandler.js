@@ -1,30 +1,22 @@
-import { getAdminDb, handleCors, sendError } from '../_lib/passkeyServer.js';
+﻿import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
-  buildBookingConfirmationComponents,
+  buildFeedbackComponents,
+  ensureRxShareToken,
   getClinicSettings,
   isValidBookingId,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
-  parseWhatsAppTemplates,
   resolveTemplateLogText,
   resolveTemplateTargets,
   sendTemplateMessage,
   writeWhatsAppLog
-} from './_lib/metaClient.js';
+} from './metaClient.js';
 
 /**
- * Send automated booking confirmation WhatsApp template for a confirmed appointment.
+ * Send immediate post-visit feedback & follow-up WhatsApp template for a completed consultation.
  */
-export async function handleBookingConfirmation(req, res, deps = {}) {
+export async function handleFeedbackRequest(req, res, deps = {}) {
   if (handleCors(req, res)) return;
-  if (req.method === 'GET') {
-    try {
-      const templates = parseWhatsAppTemplates();
-      return res.status(200).json({ ok: true, templates });
-    } catch (err) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Templates not configured.' });
-    }
-  }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
@@ -39,8 +31,8 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
     const fetchImpl = deps.fetchImpl || fetch;
 
     const clinicSettings = await getClinicSettings(db);
-    if (clinicSettings.whatsappAutoBookingEnabled === false) {
-      return res.status(200).json({ ok: true, skipped: true, reason: 'auto_booking_disabled' });
+    if (clinicSettings.whatsappAutoFeedbackEnabled === false) {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
     }
 
     const aptRef = db.collection('appointments').doc(bookingId);
@@ -50,10 +42,13 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
     }
 
     const apt = { id: aptSnap.id, ...aptSnap.data() };
+    if (apt.status !== 'Completed') {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'not_completed' });
+    }
     if (apt.whatsappOptIn === false) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'opted_out' });
     }
-    if (apt.whatsappBookingSentAt) {
+    if (apt.whatsappFeedbackSentAt) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'already_sent' });
     }
 
@@ -62,12 +57,13 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'invalid_phone' });
     }
 
+    const rxShareToken = await ensureRxShareToken(db, apt);
     const targets = resolveTemplateTargets(
-      'booking',
+      'feedback',
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildBookingConfirmationComponents(apt, clinicSettings);
+    const components = buildFeedbackComponents(apt, rxShareToken, '', clinicSettings);
 
     const results = [];
     for (const { templateName, languageCode } of targets) {
@@ -81,7 +77,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       results.push({ templateName, languageCode, ...result });
 
       await writeWhatsAppLog(db, {
-        type: 'booking_confirmation',
+        type: 'feedback_request',
         bookingId,
         to,
         templateName,
@@ -89,7 +85,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
         text: await resolveTemplateLogText({
           db,
           fetchImpl,
-          kind: 'booking',
+          kind: 'feedback',
           apt,
           clinicSettings,
           languageCode,
@@ -113,14 +109,14 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       }
       return res.status(502).json({
         ok: false,
-        error: results[0]?.error || 'Failed to send booking confirmation WhatsApp message.'
+        error: results[0]?.error || 'Failed to send feedback WhatsApp message.'
       });
     }
 
     const sentAt = new Date().toISOString();
     await aptRef.update({
-      whatsappBookingSentAt: sentAt,
-      whatsappBookingMessageId: primarySuccess.messageId || null
+      whatsappFeedbackSentAt: sentAt,
+      whatsappFeedbackMessageId: primarySuccess.messageId || null
     });
 
     return res.status(200).json({
@@ -130,10 +126,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       sentAt
     });
   } catch (err) {
-    return sendError(res, err, 'Could not process booking confirmation WhatsApp message.');
+    return sendError(res, err, 'Could not process feedback WhatsApp message.');
   }
 }
 
-export default async function handler(req, res) {
-  return handleBookingConfirmation(req, res);
-}

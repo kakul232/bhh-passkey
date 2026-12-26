@@ -1,0 +1,413 @@
+import crypto, { timingSafeEqual } from 'node:crypto';
+import zlib from 'node:zlib';
+import { GeoPoint, Timestamp } from 'firebase-admin/firestore';
+import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
+
+const ENCRYPTION_MAGIC = Buffer.from('BHBAK1', 'utf8'); // 6 bytes (compatible with homeo/scripts/restore-firestore.js)
+const SALT_LENGTH = 16;
+const IV_LENGTH = 12;
+const KEY_LENGTH = 32;
+
+const SUBCOLLECTION_ALLOWLIST = {
+  appointments: ['lab_reports']
+};
+
+export function isAuthorizedBackupCron(req) {
+  const candidates = [
+    process.env.BACKUP_CRON_SECRET,
+    process.env.WHATSAPP_CRON_SECRET,
+    process.env.CRON_SECRET
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+
+  if (candidates.length === 0) return false;
+
+  const authHeader = String(req.headers?.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) return false;
+  const provided = authHeader.slice(7).trim();
+  if (!provided) return false;
+
+  const providedBuf = Buffer.from(provided);
+  return candidates.some((secret) => {
+    const secretBuf = Buffer.from(secret);
+    return secretBuf.length === providedBuf.length && timingSafeEqual(providedBuf, secretBuf);
+  });
+}
+
+export function getIstDateParts(now = new Date()) {
+  const dateStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(now);
+
+  const timeStr = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  }).format(now);
+
+  const [year, month, day] = dateStr.split('-');
+  return {
+    dateStr,
+    timeStr,
+    year,
+    month,
+    day,
+    isoIst: `${dateStr}T${timeStr}+05:30`
+  };
+}
+
+export function serializeFirestoreValue(val) {
+  if (val === null || val === undefined) return val;
+
+  if (val instanceof Timestamp || (typeof val?.toDate === 'function' && typeof val?.seconds === 'number')) {
+    return {
+      __firestoreType: 'Timestamp',
+      seconds: val.seconds,
+      nanoseconds: val.nanoseconds ?? 0
+    };
+  }
+
+  if (
+    val instanceof GeoPoint ||
+    (typeof val?.latitude === 'number' && typeof val?.longitude === 'number' && val.constructor?.name === 'GeoPoint')
+  ) {
+    return {
+      __firestoreType: 'GeoPoint',
+      latitude: val.latitude,
+      longitude: val.longitude
+    };
+  }
+
+  if (typeof val?.path === 'string' && typeof val?.id === 'string' && typeof val?.firestore === 'object') {
+    return {
+      __firestoreType: 'DocumentReference',
+      path: val.path
+    };
+  }
+
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+    return {
+      __firestoreType: 'Bytes',
+      base64: Buffer.from(val).toString('base64')
+    };
+  }
+
+  if (val instanceof Date) {
+    return {
+      __firestoreType: 'Date',
+      iso: val.toISOString()
+    };
+  }
+
+  if (Array.isArray(val)) {
+    return val.map((item) => serializeFirestoreValue(item));
+  }
+
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) {
+        out[k] = serializeFirestoreValue(v);
+      }
+    }
+    return out;
+  }
+
+  return val;
+}
+
+export function encryptBuffer(plainBuffer, passphrase) {
+  if (!passphrase || typeof passphrase !== 'string' || passphrase.length < 8) {
+    throw new Error('BACKUP_ENCRYPTION_KEY must be at least 8 characters long.');
+  }
+  const salt = crypto.randomBytes(SALT_LENGTH);
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const key = crypto.scryptSync(passphrase, salt, KEY_LENGTH);
+
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plainBuffer), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+
+  return Buffer.concat([ENCRYPTION_MAGIC, salt, iv, authTag, encrypted]);
+}
+
+export function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function shouldCheckSubcollections(collectionId, docData, deepScan) {
+  if (deepScan) return { mode: 'list' };
+  const knownSubs = SUBCOLLECTION_ALLOWLIST[collectionId];
+  if (!knownSubs) return { mode: 'none' };
+  if (collectionId === 'appointments') {
+    const hasOffloadedLab =
+      Array.isArray(docData?.labReports) &&
+      docData.labReports.some((r) => r?.payloadInSubcollection);
+    return hasOffloadedLab ? { mode: 'known', names: knownSubs } : { mode: 'none' };
+  }
+  return { mode: 'known', names: knownSubs };
+}
+
+export async function exportCollection(collectionRef, { deepScan = false } = {}) {
+  const snapshot = await collectionRef.get();
+  const documents = {};
+
+  for (const docSnap of snapshot.docs) {
+    const rawData = docSnap.data();
+    const scanPlan = shouldCheckSubcollections(collectionRef.id, rawData, deepScan);
+    const exportedSubcollections = {};
+
+    if (scanPlan.mode === 'list' && typeof docSnap.ref?.listCollections === 'function') {
+      const subcollections = await docSnap.ref.listCollections();
+      for (const subCol of subcollections) {
+        exportedSubcollections[subCol.id] = await exportCollection(subCol, { deepScan });
+      }
+    } else if (scanPlan.mode === 'known' && typeof docSnap.ref?.collection === 'function') {
+      for (const subName of scanPlan.names) {
+        const subDocs = await exportCollection(docSnap.ref.collection(subName), { deepScan });
+        if (Object.keys(subDocs).length > 0) {
+          exportedSubcollections[subName] = subDocs;
+        }
+      }
+    }
+
+    documents[docSnap.id] = {
+      data: serializeFirestoreValue(rawData),
+      ...(Object.keys(exportedSubcollections).length > 0
+        ? { subcollections: exportedSubcollections }
+        : {})
+    };
+  }
+
+  return documents;
+}
+
+async function upsertGitHubRepoFile({ repo, token, path, contentBuffer, message, fetchImpl = fetch }) {
+  const apiBase = `https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'bhh-passkey-backup-cron',
+    'Content-Type': 'application/json'
+  };
+
+  let existingSha = null;
+  const getRes = await fetchImpl(apiBase, { method: 'GET', headers });
+  if (getRes.ok) {
+    const existingJson = await getRes.json().catch(() => null);
+    if (existingJson?.sha) existingSha = existingJson.sha;
+  } else if (getRes.status !== 404) {
+    const errText = await getRes.text().catch(() => '');
+    throw new Error(`GitHub lookup failed (${getRes.status}) for ${path}: ${errText.slice(0, 200)}`);
+  }
+
+  const putRes = await fetchImpl(apiBase, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({
+      message,
+      content: contentBuffer.toString('base64'),
+      ...(existingSha ? { sha: existingSha } : {})
+    })
+  });
+
+  if (!putRes.ok) {
+    const errText = await putRes.text().catch(() => '');
+    throw new Error(`GitHub upload failed (${putRes.status}) for ${path}: ${errText.slice(0, 200)}`);
+  }
+
+  return putRes.json().catch(() => ({}));
+}
+
+function resolveProjectId() {
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed?.project_id) return parsed.project_id;
+    } catch {
+      // ignore
+    }
+  }
+  return process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || 'barman-homoeo-hall';
+}
+
+/**
+ * Dedicated DB Backup Cron Endpoint (DPDPA 2023 compliant).
+ * Mirrors `.github/workflows/nightly-database-backup.yml` & `scripts/backup-firestore.js`:
+ *   1. Exports all Firestore collections (with targeted subcollection allowlist)
+ *   2. Serializes Firestore types losslessly, gzips, and encrypts with AES-256-GCM (BHBAK1)
+ *   3. Commits encrypted archive + non-PHI manifest to private BACKUP_REPO via GitHub REST API
+ *   4. Writes immutable audit log entry in `audit_logs`
+ *
+ * Route: POST|GET /api/backup/run
+ * Auth:  Authorization: Bearer <BACKUP_CRON_SECRET | WHATSAPP_CRON_SECRET | CRON_SECRET>
+ * Query/Body options:
+ *   - deepScan: boolean (default false)
+ *   - dryRun: boolean (default false; skips GitHub upload and audit log)
+ */
+export async function handleDatabaseBackup(req, res, deps = {}) {
+  if (handleCors(req, res)) return;
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (!isAuthorizedBackupCron(req)) {
+    return res.status(401).json({ error: 'Unauthorized backup cron request.' });
+  }
+
+  const encryptionKey = String(deps.encryptionKey ?? process.env.BACKUP_ENCRYPTION_KEY ?? '').trim();
+  if (!encryptionKey || encryptionKey.length < 8) {
+    return res.status(503).json({
+      ok: false,
+      error: 'BACKUP_ENCRYPTION_KEY (min 8 chars) is required for DPDPA-compliant encrypted backups.'
+    });
+  }
+
+  const dryRun =
+    String(req.body?.dryRun ?? req.query?.dryRun ?? '').toLowerCase() === 'true' ||
+    req.body?.dryRun === true;
+  const deepScan =
+    String(req.body?.deepScan ?? req.query?.deepScan ?? '').toLowerCase() === 'true' ||
+    req.body?.deepScan === true;
+
+  const backupRepo = String(deps.backupRepo ?? process.env.BACKUP_REPO ?? '').trim();
+  const backupRepoToken = String(deps.backupRepoToken ?? process.env.BACKUP_REPO_TOKEN ?? '').trim();
+
+  if (!dryRun && (!backupRepo || !backupRepoToken)) {
+    return res.status(503).json({
+      ok: false,
+      error: 'BACKUP_REPO and BACKUP_REPO_TOKEN environment variables are required.'
+    });
+  }
+
+  try {
+    const db = deps.db || getAdminDb();
+    const fetchImpl = deps.fetchImpl || fetch;
+    const now = deps.now instanceof Date ? deps.now : new Date();
+    const projectId = deps.projectId || resolveProjectId();
+    const ist = getIstDateParts(now);
+
+    const rootCollections = await db.listCollections();
+    const collectionsData = {};
+    const collectionCounts = {};
+    let totalDocuments = 0;
+
+    for (const colRef of rootCollections) {
+      const docs = await exportCollection(colRef, { deepScan });
+      const count = Object.keys(docs).length;
+      collectionsData[colRef.id] = docs;
+      collectionCounts[colRef.id] = count;
+      totalDocuments += count;
+    }
+
+    const exportedAtUtc = now.toISOString();
+    const payload = {
+      meta: {
+        version: 1,
+        projectId,
+        exportedAtIst: ist.isoIst,
+        exportedAtUtc,
+        totalCollections: rootCollections.length,
+        totalDocuments,
+        collectionCounts
+      },
+      collections: collectionsData
+    };
+
+    const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+    const plainSha256 = sha256Hex(jsonBuffer);
+    const gzipBuffer = zlib.gzipSync(jsonBuffer, { level: zlib.constants.Z_BEST_COMPRESSION });
+    const encryptedBuffer = encryptBuffer(gzipBuffer, encryptionKey);
+    const artifactSha256 = sha256Hex(encryptedBuffer);
+
+    const baseName = `${projectId}-${ist.dateStr}-IST`;
+    const backupFileName = `${baseName}.json.gz.enc`;
+    const manifestFileName = `${baseName}-manifest.json`;
+
+    const manifest = {
+      version: 1,
+      projectId,
+      dateIst: ist.dateStr,
+      exportedAtIst: ist.isoIst,
+      exportedAtUtc,
+      encrypted: true,
+      algorithm: 'AES-256-GCM (scrypt)',
+      fileName: backupFileName,
+      uncompressedBytes: jsonBuffer.length,
+      gzipBytes: gzipBuffer.length,
+      outputBytes: encryptedBuffer.length,
+      plainSha256,
+      artifactSha256,
+      totalCollections: rootCollections.length,
+      totalDocuments,
+      collectionCounts
+    };
+
+    if (!dryRun) {
+      const targetDir = `${ist.year}/${ist.month}`;
+      const commitMessage = `chore(backup): nightly Firestore backup ${ist.dateStr} IST`;
+      const manifestBuffer = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
+
+      await upsertGitHubRepoFile({
+        repo: backupRepo,
+        token: backupRepoToken,
+        path: `${targetDir}/${backupFileName}`,
+        contentBuffer: encryptedBuffer,
+        message: commitMessage,
+        fetchImpl
+      });
+
+      await upsertGitHubRepoFile({
+        repo: backupRepo,
+        token: backupRepoToken,
+        path: `${targetDir}/${manifestFileName}`,
+        contentBuffer: manifestBuffer,
+        message: commitMessage,
+        fetchImpl
+      });
+
+      const auditId = `backup_${ist.dateStr}_${crypto.randomUUID().slice(0, 8)}`;
+      await db.collection('audit_logs').doc(auditId).set({
+        id: auditId,
+        timestamp: exportedAtUtc,
+        istTimestamp: ist.isoIst,
+        category: 'SYSTEM_BACKUP',
+        action: 'NIGHTLY_DATABASE_BACKUP',
+        actor: 'vercel-backup-cron',
+        projectId,
+        encrypted: true,
+        fileName: backupFileName,
+        totalCollections: rootCollections.length,
+        totalDocuments,
+        collectionCounts,
+        plainSha256,
+        artifactSha256,
+        status: 'SUCCESS'
+      });
+
+      return res.status(200).json({
+        ok: true,
+        dryRun: false,
+        backupPath: `${targetDir}/${backupFileName}`,
+        manifestPath: `${targetDir}/${manifestFileName}`,
+        auditId,
+        manifest
+      });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      dryRun: true,
+      manifest
+    });
+  } catch (err) {
+    return sendError(res, err, 'Database backup failed.');
+  }
+}

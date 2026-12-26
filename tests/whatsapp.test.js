@@ -14,10 +14,11 @@ import {
   buildFollowupBucketMeta,
   normalizeFollowupReminderDays
 } from '../api/whatsapp/_lib/followupRemindersHandler.js';
-import { handleBookingConfirmation } from '../api/whatsapp/booking-confirmation.js';
-import { handleFeedbackRequest } from '../api/whatsapp/feedback-request.js';
-import { handleProcessFeedbackQueue } from '../api/whatsapp/process-feedback-queue.js';
-import { handleWebhook } from '../api/whatsapp/webhook.js';
+import { handleBookingConfirmation } from '../api/whatsapp/_lib/bookingConfirmationHandler.js';
+import { handleFeedbackRequest } from '../api/whatsapp/_lib/feedbackRequestHandler.js';
+import { handleProcessFeedbackQueue } from '../api/whatsapp/_lib/processFeedbackQueueHandler.js';
+import { handleWebhook } from '../api/whatsapp/_lib/webhookHandler.js';
+import { handleWhatsAppCron } from '../api/whatsapp/_lib/cronHandler.js';
 
 function createMockRes() {
   const res = {
@@ -1469,6 +1470,59 @@ test('process-feedback-queue pricing-analytics supports startAt with HALF_HOUR a
     else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
     if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
     else process.env.DR_EMAIL_ID = prevDr;
+  }
+});
+
+test('handleWhatsAppCron enforces cron secret, validates job, and runs feedback/both', async () => {
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  process.env.WHATSAPP_CRON_SECRET = 'test-cron-secret-123';
+
+  try {
+    // 1. Unauthorized without valid bearer secret
+    const unauthRes = createMockRes();
+    await handleWhatsAppCron({ method: 'POST', headers: {}, body: { job: 'feedback' }, query: {} }, unauthRes, {});
+    assert.equal(unauthRes.statusCode, 401);
+
+    // 2. Rejects invalid job name
+    const badRes = createMockRes();
+    await handleWhatsAppCron(
+      { method: 'POST', headers: { authorization: 'Bearer test-cron-secret-123' }, body: { job: 'unknown' }, query: {} },
+      badRes,
+      {}
+    );
+    assert.equal(badRes.statusCode, 400);
+
+    // 3. Runs job=feedback
+    const db = createMockDb({
+      clinic_config: {
+        settings: { whatsappAutoFeedbackEnabled: false, whatsappAutoFollowupEnabled: false }
+      }
+    });
+    const feedbackRes = createMockRes();
+    await handleWhatsAppCron(
+      { method: 'POST', headers: { authorization: 'Bearer test-cron-secret-123' }, body: { job: 'feedback' }, query: {} },
+      feedbackRes,
+      { db }
+    );
+    assert.equal(feedbackRes.statusCode, 200);
+    assert.equal(feedbackRes.body.ok, true);
+    assert.equal(feedbackRes.body.skipped, true);
+
+    // 4. Runs job=both and returns combined feedback + followup summaries
+    const bothRes = createMockRes();
+    await handleWhatsAppCron(
+      { method: 'POST', headers: { authorization: 'Bearer test-cron-secret-123' }, body: { job: 'both' }, query: {} },
+      bothRes,
+      { db }
+    );
+    assert.equal(bothRes.statusCode, 200);
+    assert.equal(bothRes.body.ok, true);
+    assert.equal(bothRes.body.job, 'both');
+    assert.equal(bothRes.body.feedback.status, 200);
+    assert.equal(bothRes.body.followup.status, 200);
+  } finally {
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
   }
 });
 

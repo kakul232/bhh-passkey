@@ -1,11 +1,11 @@
-import { timingSafeEqual } from 'node:crypto';
+﻿import { timingSafeEqual } from 'node:crypto';
 import {
   getAdminDb,
   handleCors,
   isAuthorizedDoctorEmail,
   sendError,
   verifyFirebaseBearerToken
-} from '../_lib/passkeyServer.js';
+} from '../../_lib/passkeyServer.js';
 import {
   buildFeedbackComponents,
   ensureRxShareToken,
@@ -18,8 +18,8 @@ import {
   sendTemplateMessage,
   sendTextMessage,
   writeWhatsAppLog
-} from './_lib/metaClient.js';
-import { handleProcessFollowupReminders } from './_lib/followupRemindersHandler.js';
+} from './metaClient.js';
+import { handleProcessFollowupReminders } from './followupRemindersHandler.js';
 
 function isAuthorizedCron(req) {
   const secret = (process.env.WHATSAPP_CRON_SECRET || process.env.CRON_SECRET || '').trim();
@@ -303,6 +303,3 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
   }
 }
 
-export default async function handler(req, res) {
-  return handleProcessFeedbackQueue(req, res);
-}

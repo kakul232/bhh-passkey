@@ -1,12 +1,12 @@
-import { getAdminDb, getAdminMessaging, sendError } from '../_lib/passkeyServer.js';
-import { sendFcmPatientPush } from '../push/_lib/fcmClient.js';
+﻿import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServer.js';
+import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
 import {
   formatMetaStatusError,
   getClinicSettings,
   normalizeWhatsAppPhone,
   sendTemplateMessage,
   writeWhatsAppLog
-} from './_lib/metaClient.js';
+} from './metaClient.js';
 
 /**
  * Meta Cloud API Webhook endpoint (WhatsApp + Facebook Page Messenger log-only):
@@ -149,7 +149,7 @@ export async function handleWebhook(req, res, deps = {}) {
 
             if (subSnap.docs.length > 0) {
               const fcmPayload = {
-                title: `New WhatsApp — ${senderPhone || 'Patient'}`,
+                title: `New WhatsApp â€” ${senderPhone || 'Patient'}`,
                 body: sanitizedPreview.slice(0, 140),
                 url: '/doctor/messages',
                 tag: `bhh-wa-inbound-${msg.id || senderPhone || Date.now()}`,
@@ -225,6 +225,3 @@ export async function handleWebhook(req, res, deps = {}) {
   }
 }
 
-export default async function handler(req, res) {
-  return handleWebhook(req, res);
-}
