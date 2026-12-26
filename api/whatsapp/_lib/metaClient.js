@@ -502,12 +502,28 @@ export async function ensureRxShareToken(db, apt) {
   return token;
 }
 
+function parseStartAtToUnix(startAt) {
+  if (startAt === null || startAt === undefined || startAt === '') return null;
+  if (typeof startAt === 'number' && Number.isFinite(startAt) && startAt > 0) {
+    return startAt > 1e12 ? Math.floor(startAt / 1000) : Math.floor(startAt);
+  }
+  const str = String(startAt).trim();
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+  }
+  const ms = Date.parse(str);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : null;
+}
+
 /**
  * Fetch Meta WABA pricing_analytics (delivered volume + approximate cost in account currency).
+ * Supports optional `startAt` (ISO timestamp or Unix seconds) for exact spend since a balance snapshot.
  * Requires WHATSAPP_ACCESS_TOKEN with whatsapp_business_management and a resolvable WABA ID.
  */
 export async function fetchMetaPricingAnalytics({
   days = 30,
+  startAt = null,
   fetchImpl = fetch,
   nowMs = Date.now()
 } = {}) {
@@ -528,19 +544,37 @@ export async function fetchMetaPricingAnalytics({
 
   const clampedDays = Math.min(365, Math.max(1, Math.round(Number(days) || 30)));
   const endUnix = Math.floor(nowMs / 1000);
-  const startUnix = endUnix - clampedDays * 24 * 60 * 60;
+  const parsedStartUnix = parseStartAtToUnix(startAt);
+  const minAllowedStartUnix = endUnix - 365 * 24 * 60 * 60;
+  const isCustomStart = parsedStartUnix !== null;
+  const startUnix = isCustomStart
+    ? Math.min(endUnix, Math.max(minAllowedStartUnix, parsedStartUnix))
+    : endUnix - clampedDays * 24 * 60 * 60;
+  const spanDays = Math.max(0, (endUnix - startUnix) / (24 * 60 * 60));
 
-  // Single quotes inside metric_types/dimensions are required by Meta Graph API dot-syntax
-  const fields = `currency,pricing_analytics.start(${startUnix}).end(${endUnix}).granularity(DAILY).metric_types(['VOLUME','COST']).dimensions(['PRICING_CATEGORY','COUNTRY','PRICING_TYPE'])`;
-  const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}?fields=${fields}`;
-
-  try {
+  // Prefer HALF_HOUR granularity for exact post-snapshot spend windows (<= 30 days)
+  const requestAnalytics = async (granularity) => {
+    // Single quotes inside metric_types/dimensions are required by Meta Graph API dot-syntax
+    const fields = `currency,pricing_analytics.start(${startUnix}).end(${endUnix}).granularity(${granularity}).metric_types(['VOLUME','COST']).dimensions(['PRICING_CATEGORY','COUNTRY','PRICING_TYPE'])`;
+    const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}?fields=${fields}`;
     const res = await fetchImpl(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: getTimeoutSignal(8000)
     });
     const data = await res.json().catch(() => ({}));
+    return { res, data, granularity };
+  };
+
+  try {
+    const preferredGranularity = isCustomStart && spanDays <= 30 ? 'HALF_HOUR' : 'DAILY';
+    let { res, data, granularity: granularityUsed } = await requestAnalytics(preferredGranularity);
+
+    // Fallback gracefully to DAILY if Meta rejects HALF_HOUR for the requested window
+    if (!res.ok && res.status === 400 && preferredGranularity === 'HALF_HOUR') {
+      ({ res, data, granularity: granularityUsed } = await requestAnalytics('DAILY'));
+    }
+
     if (!res.ok) {
       return {
         ok: false,
@@ -618,6 +652,8 @@ export async function fetchMetaPricingAnalytics({
       days: clampedDays,
       startUnix,
       endUnix,
+      startAt: new Date(startUnix * 1000).toISOString(),
+      granularity: granularityUsed,
       totalVolume,
       billableVolume,
       freeVolume: Math.max(0, totalVolume - billableVolume),

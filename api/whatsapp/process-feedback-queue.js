@@ -55,6 +55,7 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
       const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
       const result = await fetchMetaPricingAnalytics({
         days: req.query?.days,
+        startAt: req.query?.startAt || null,
         fetchImpl,
         nowMs
       });

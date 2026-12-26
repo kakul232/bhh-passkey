@@ -1400,4 +1400,76 @@ test('process-feedback-queue GET ?action=pricing-analytics enforces doctor auth 
   }
 });
 
+test('process-feedback-queue pricing-analytics supports startAt with HALF_HOUR and falls back to DAILY on 400', async () => {
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevDr = process.env.DR_EMAIL_ID;
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = '2696464920859628';
+  process.env.DR_EMAIL_ID = "['dr.barmanhomeohall@gmail.com']";
+
+  try {
+    const requestedUrls = [];
+    const fetchImpl = async (url) => {
+      const s = String(url);
+      requestedUrls.push(s);
+      if (s.includes('granularity(HALF_HOUR)')) {
+        return {
+          ok: false,
+          status: 400,
+          async json() { return { error: { message: 'HALF_HOUR not supported for range' } }; }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            currency: 'INR',
+            pricing_analytics: {
+              data: [
+                {
+                  data_points: [
+                    { start: 1798050600, end: 1798137000, country: 'IN', pricing_type: 'REGULAR', pricing_category: 'MARKETING', volume: 7, cost: 6.0417 },
+                    { start: 1798050600, end: 1798137000, country: 'IN', pricing_type: 'REGULAR', pricing_category: 'UTILITY', volume: 10, cost: 1.15 }
+                  ]
+                }
+              ]
+            }
+          };
+        }
+      };
+    };
+
+    const startAtIso = '2026-12-23T05:46:39.000Z';
+    const expectedStartUnix = Math.floor(Date.parse(startAtIso) / 1000);
+    const res = createMockRes();
+    await handleProcessFeedbackQueue(
+      { method: 'GET', headers: {}, query: { action: 'pricing-analytics', days: '30', startAt: startAtIso } },
+      res,
+      {
+        verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }),
+        fetchImpl,
+        nowMs: Date.parse('2026-12-26T16:40:00.000Z')
+      }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(requestedUrls.length, 2);
+    assert.ok(requestedUrls[0].includes(`start(${expectedStartUnix})`));
+    assert.ok(requestedUrls[0].includes('granularity(HALF_HOUR)'));
+    assert.ok(requestedUrls[1].includes('granularity(DAILY)'));
+    assert.equal(res.body.granularity, 'DAILY');
+    assert.equal(res.body.totalCost, 7.1917);
+    assert.equal(res.body.totalCostWithGst, Number((7.1917 * 1.18).toFixed(4)));
+  } finally {
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
+    else process.env.DR_EMAIL_ID = prevDr;
+  }
+});
+
 
