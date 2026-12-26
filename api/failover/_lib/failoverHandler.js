@@ -499,7 +499,14 @@ async function handleAppointmentUpdate(req, res, deps) {
   const newDate = sanitizedUpdates.date ? String(sanitizedUpdates.date).trim() : oldDate;
   const newSlot = sanitizedUpdates.timeSlot ? String(sanitizedUpdates.timeSlot).trim() : oldSlot;
   const slotChanged = Boolean(newDate && newSlot && (newDate !== oldDate || newSlot !== oldSlot));
-  const becomingCancelled = sanitizedUpdates.status === 'Cancelled' && baseData.status !== 'Cancelled';
+  const becomingCancelledOrBinned =
+    (sanitizedUpdates.status === 'Cancelled' || sanitizedUpdates.status === 'Binned') &&
+    baseData.status !== sanitizedUpdates.status;
+  const restoringActive =
+    (baseData.status === 'Binned' || baseData.status === 'Cancelled') &&
+    sanitizedUpdates.status &&
+    sanitizedUpdates.status !== 'Binned' &&
+    sanitizedUpdates.status !== 'Cancelled';
 
   if (slotChanged && !DATE_REGEX.test(newDate)) {
     return res.status(400).json({ error: 'Valid appointment date is required.' });
@@ -517,8 +524,10 @@ async function handleAppointmentUpdate(req, res, deps) {
   await backupDb.runTransaction(async (tx) => {
     let newSlotSnap = null;
     let oldSlotSnap = null;
-    const newSlotRef = slotChanged ? backupDb.collection('booked_slots').doc(newDate) : null;
-    const oldSlotRef = (slotChanged || becomingCancelled) && DATE_REGEX.test(oldDate) && oldSlot
+    const newSlotRef = slotChanged || (restoringActive && DATE_REGEX.test(newDate) && newSlot)
+      ? backupDb.collection('booked_slots').doc(newDate)
+      : null;
+    const oldSlotRef = (slotChanged || becomingCancelledOrBinned) && DATE_REGEX.test(oldDate) && oldSlot
       ? backupDb.collection('booked_slots').doc(oldDate)
       : null;
 
@@ -597,6 +606,85 @@ async function handleAppointmentUpdate(req, res, deps) {
     appointmentId,
     appointment: stripFailoverMeta(mergedApt),
     updatedAt: nowIso
+  });
+}
+
+async function handleAppointmentDelete(req, res, deps) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+  await requireStaffOrDoctor(req, deps, 'doctor');
+  if (!checkBackupConfigured(deps)) {
+    return res.status(503).json({ error: 'Backup storage is not ready yet.' });
+  }
+
+  const body = parseJsonBody(req);
+  const appointmentId = String(body?.appointmentId || '').trim();
+  if (!appointmentId || appointmentId.length > 32) {
+    return res.status(400).json({ error: 'Valid appointmentId is required.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const backupDb = getBackupDb(deps);
+  const aptRef = backupDb.collection('appointments').doc(appointmentId);
+  const idRef = backupDb.collection('booking_ids').doc(appointmentId);
+  let freedSlot = null;
+  let rxShareToken = null;
+
+  await backupDb.runTransaction(async (tx) => {
+    const aptSnap = await tx.get(aptRef);
+    const data = aptSnap.exists ? aptSnap.data() || {} : {};
+    const date = String(data.date || body?.date || '').trim();
+    const timeSlot = String(data.timeSlot || body?.timeSlot || '').trim();
+    rxShareToken = data.rxShareToken ? String(data.rxShareToken).trim() : null;
+
+    if (DATE_REGEX.test(date) && timeSlot) {
+      const slotRef = backupDb.collection('booked_slots').doc(date);
+      const slotSnap = await tx.get(slotRef);
+      if (slotSnap.exists && Array.isArray(slotSnap.data()?.slots)) {
+        const currentSlots = slotSnap.data().slots;
+        const nextSlots = currentSlots.filter((s) => s !== timeSlot);
+        if (nextSlots.length !== currentSlots.length) {
+          tx.set(slotRef, {
+            date,
+            slots: nextSlots,
+            updatedAt: nowIso,
+            _failoverPendingSync: true,
+            _failoverUpdatedAt: nowIso
+          }, { merge: true });
+          freedSlot = { date, timeSlot };
+        }
+      }
+    }
+
+    if (typeof tx.delete === 'function') {
+      tx.delete(aptRef);
+      tx.delete(idRef);
+      if (rxShareToken && rxShareToken.length >= 12) {
+        tx.delete(backupDb.collection('shared_prescriptions').doc(rxShareToken));
+      }
+    }
+  });
+
+  // Fallback for test/minimal transaction mocks without tx.delete
+  if (typeof aptRef.delete === 'function') {
+    await aptRef.delete().catch(() => {});
+  }
+  if (typeof idRef.delete === 'function') {
+    await idRef.delete().catch(() => {});
+  }
+  if (rxShareToken && rxShareToken.length >= 12) {
+    const rxRef = backupDb.collection('shared_prescriptions').doc(rxShareToken);
+    if (typeof rxRef.delete === 'function') {
+      await rxRef.delete().catch(() => {});
+    }
+  }
+
+  return res.status(200).json({
+    ok: true,
+    source: 'backup',
+    appointmentId,
+    freedSlot
   });
 }
 
@@ -944,6 +1032,8 @@ export async function handleFailoverRequest(req, res, deps = {}) {
         return await handleRegister(req, res, deps);
       case 'appointment-update':
         return await handleAppointmentUpdate(req, res, deps);
+      case 'appointment-delete':
+        return await handleAppointmentDelete(req, res, deps);
       case 'appointments':
         return await handleAppointmentsList(req, res, deps);
       case 'prescription':

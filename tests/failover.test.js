@@ -71,6 +71,10 @@ function createInMemoryDb(initial = {}, { failQuotaOnCollections = new Set(), fa
       },
       async update(data) {
         return this.set(data, { merge: true });
+      },
+      async delete() {
+        maybeThrowQuota(col);
+        ensureCol(col).delete(id);
       }
     };
   }
@@ -124,7 +128,8 @@ function createInMemoryDb(initial = {}, { failQuotaOnCollections = new Set(), fa
       const staged = [];
       const tx = {
         async get(ref) { return ref.get(); },
-        set(ref, data, opts) { staged.push(() => ref.set(data, opts)); }
+        set(ref, data, opts) { staged.push(() => ref.set(data, opts)); },
+        delete(ref) { staged.push(() => ref.delete()); }
       };
       const result = await fn(tx);
       for (const op of staged) await op();
@@ -386,4 +391,70 @@ test('failover/appointment-update lets doctor & attendance modify appointments, 
   assert.equal(backupDb._store.get('appointments').get('BHH-2026-40001')._failoverPendingSync, true);
   assert.deepEqual(backupDb._store.get('booked_slots').get('2026-12-28').slots, []);
   assert.deepEqual(backupDb._store.get('booked_slots').get('2026-12-29').slots, ['11:00 AM']);
+});
+
+test('failover/appointment-delete is doctor-only, deletes appointment + booking_ids + shared Rx, and frees slot', async () => {
+  const backupDb = createInMemoryDb({
+    booked_slots: {
+      '2026-12-28': { date: '2026-12-28', slots: ['09:00 AM', '10:00 AM'] }
+    },
+    booking_ids: {
+      'BHH-1226-50001': { createdAt: '2026-12-27T01:00:00.000Z' }
+    },
+    shared_prescriptions: {
+      'abc123def45678': { appointmentId: 'BHH-1226-50001' }
+    },
+    appointments: {
+      'BHH-1226-50001': {
+        id: 'BHH-1226-50001',
+        date: '2026-12-28',
+        timeSlot: '09:00 AM',
+        rxShareToken: 'abc123def45678'
+      }
+    }
+  });
+
+  // Non-doctor staff is rejected with 403
+  const staffRes = createMockRes();
+  await handleFailoverRequest(
+    {
+      method: 'POST',
+      query: { action: 'appointment-delete' },
+      headers: { authorization: 'Bearer staff-tok' },
+      body: { appointmentId: 'BHH-1226-50001' }
+    },
+    staffRes,
+    {
+      backupDb,
+      backupConfigured: true,
+      verifyBearerToken: async () => ({ email: 'desk@example.com' }),
+      isAuthorizedDoctorEmail: () => false,
+      isAuthorizedForPortal: async () => true
+    }
+  );
+  assert.equal(staffRes.statusCode, 403);
+  assert.equal(backupDb._store.get('appointments').has('BHH-1226-50001'), true);
+
+  // Doctor deletes permanently and frees the slot
+  const docRes = createMockRes();
+  await handleFailoverRequest(
+    {
+      method: 'POST',
+      query: { action: 'appointment-delete' },
+      headers: { authorization: 'Bearer doc-tok' },
+      body: { appointmentId: 'BHH-1226-50001' }
+    },
+    docRes,
+    {
+      backupDb,
+      backupConfigured: true,
+      verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }),
+      isAuthorizedDoctorEmail: () => true
+    }
+  );
+  assert.equal(docRes.statusCode, 200);
+  assert.equal(backupDb._store.get('appointments').has('BHH-1226-50001'), false);
+  assert.equal(backupDb._store.get('booking_ids').has('BHH-1226-50001'), false);
+  assert.equal(backupDb._store.get('shared_prescriptions').has('abc123def45678'), false);
+  assert.deepEqual(backupDb._store.get('booked_slots').get('2026-12-28').slots, ['10:00 AM']);
 });

@@ -1,4 +1,11 @@
-﻿import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
+import {
+  getAdminDb,
+  getBackupAdminDb,
+  handleCors,
+  isBackupDbConfigured,
+  isQuotaExhaustedError,
+  sendError
+} from '../../_lib/passkeyServer.js';
 import {
   buildFeedbackComponents,
   ensureRxShareToken,
@@ -27,16 +34,49 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
       return res.status(400).json({ error: 'Valid bookingId is required.' });
     }
 
-    const db = deps.db || getAdminDb();
+    const requestedSource = req.body?.source === 'backup' ? 'backup' : 'primary';
+    const hasBackup = Boolean(deps.backupDb) || isBackupDbConfigured();
+    let activeSource = requestedSource;
+    let db = deps.db || (requestedSource === 'backup' && hasBackup ? getBackupAdminDb() : getAdminDb());
     const fetchImpl = deps.fetchImpl || fetch;
 
-    const clinicSettings = await getClinicSettings(db);
-    if (clinicSettings.whatsappAutoFeedbackEnabled === false) {
-      return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
+    let clinicSettings;
+    let aptRef;
+    let aptSnap;
+    try {
+      clinicSettings = await getClinicSettings(db);
+      if (clinicSettings.whatsappAutoFeedbackEnabled === false) {
+        return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
+      }
+      aptRef = db.collection('appointments').doc(bookingId);
+      aptSnap = await aptRef.get();
+    } catch (readErr) {
+      if (activeSource === 'primary' && isQuotaExhaustedError(readErr) && hasBackup && !deps.db) {
+        activeSource = 'backup';
+        db = deps.backupDb || getBackupAdminDb();
+        clinicSettings = await getClinicSettings(db);
+        if (clinicSettings.whatsappAutoFeedbackEnabled === false) {
+          return res.status(200).json({ ok: true, skipped: true, reason: 'auto_feedback_disabled' });
+        }
+        aptRef = db.collection('appointments').doc(bookingId);
+        aptSnap = await aptRef.get();
+      } else {
+        throw readErr;
+      }
     }
 
-    const aptRef = db.collection('appointments').doc(bookingId);
-    const aptSnap = await aptRef.get();
+    if (!aptSnap.exists && activeSource === 'primary' && hasBackup && !deps.db) {
+      const backupDb = deps.backupDb || getBackupAdminDb();
+      const backupAptRef = backupDb.collection('appointments').doc(bookingId);
+      const backupAptSnap = await backupAptRef.get().catch(() => null);
+      if (backupAptSnap?.exists) {
+        activeSource = 'backup';
+        db = backupDb;
+        aptRef = backupAptRef;
+        aptSnap = backupAptSnap;
+      }
+    }
+
     if (!aptSnap.exists) {
       return res.status(404).json({ error: 'Appointment not found.' });
     }
@@ -76,25 +116,30 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
       });
       results.push({ templateName, languageCode, ...result });
 
-      await writeWhatsAppLog(db, {
-        type: 'feedback_request',
-        bookingId,
-        to,
-        templateName,
-        languageCode,
-        text: await resolveTemplateLogText({
-          db,
-          fetchImpl,
-          kind: 'feedback',
-          apt,
-          clinicSettings,
+      try {
+        await writeWhatsAppLog(db, {
+          type: 'feedback_request',
+          bookingId,
+          to,
+          templateName,
           languageCode,
-          templateName
-        }),
-        status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
-        messageId: result.messageId || null,
-        error: result.error || result.reason || null
-      });
+          text: await resolveTemplateLogText({
+            db,
+            fetchImpl,
+            kind: 'feedback',
+            apt,
+            clinicSettings,
+            languageCode,
+            templateName
+          }),
+          status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
+          messageId: result.messageId || null,
+          error: result.error || result.reason || null,
+          ...(activeSource === 'backup' ? { source: 'backup' } : {})
+        });
+      } catch (logErr) {
+        console.warn('[whatsapp] feedback log write skipped:', logErr?.message || logErr);
+      }
     }
 
     const primarySuccess = results.find((r) => r.ok);
@@ -116,12 +161,18 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
     const sentAt = new Date().toISOString();
     await aptRef.update({
       whatsappFeedbackSentAt: sentAt,
-      whatsappFeedbackMessageId: primarySuccess.messageId || null
+      whatsappFeedbackMessageId: primarySuccess.messageId || null,
+      ...(activeSource === 'backup'
+        ? { _failoverPendingSync: true, _failoverUpdatedAt: sentAt }
+        : {})
+    }).catch((err) => {
+      console.warn('[whatsapp] feedback sent stamp skipped:', err?.message || err);
     });
 
     return res.status(200).json({
       ok: true,
       bookingId,
+      source: activeSource,
       messageId: primarySuccess.messageId || null,
       sentAt
     });
