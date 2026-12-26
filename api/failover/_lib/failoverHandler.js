@@ -60,11 +60,16 @@ function normalizePhone10(phone) {
 }
 
 function generateBookingId(dateStr = '') {
-  const year = /^\d{4}/.test(String(dateStr))
-    ? String(dateStr).slice(0, 4)
-    : String(new Date().getFullYear());
+  let mmyy;
+  const match = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (match) {
+    mmyy = `${match[2]}${match[1].slice(-2)}`;
+  } else {
+    const now = new Date();
+    mmyy = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getFullYear()).slice(-2)}`;
+  }
   const num = randomInt(10000, 99999);
-  return `BHH-${year}-${num}`;
+  return `BHH-${mmyy}-${num}`;
 }
 
 function stripFailoverMeta(docData = {}) {

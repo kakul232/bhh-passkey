@@ -209,7 +209,7 @@ test('failover/register atomically books slot, rejects duplicates, and marks _fa
   assert.equal(res1.statusCode, 200);
   assert.equal(res1.body.ok, true);
   assert.equal(res1.body.source, 'backup');
-  assert.match(res1.body.bookingId, /^BHH-2026-\d{5}$/);
+  assert.match(res1.body.bookingId, /^BHH-1226-\d{5}$/);
   assert.equal(backupDb._store.get('appointments').get(res1.body.bookingId)._failoverPendingSync, true);
 
   // Duplicate slot rejected with 409

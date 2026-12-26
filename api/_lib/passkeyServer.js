@@ -270,18 +270,30 @@ export async function isAuthorizedForPortal(email, portal = 'doctor') {
   if (isAuthorizedDoctorEmail(clean)) return true;
   if (portal === 'doctor') return false;
 
-  const db = getAdminDb();
-  const [aclSnap, settingsSnap] = await Promise.all([
-    db.collection('clinic_private').doc('staff_acl').get(),
-    db.collection('clinic_config').doc('settings').get()
-  ]);
+  async function readStaffEmails(db) {
+    const [aclSnap, settingsSnap] = await Promise.all([
+      db.collection('clinic_private').doc('staff_acl').get(),
+      db.collection('clinic_config').doc('settings').get()
+    ]);
+    const aclEmails = aclSnap.exists ? (aclSnap.data()?.authorizedStaffEmails || []) : [];
+    const settingsEmails = settingsSnap.exists
+      ? (settingsSnap.data()?.clinicSettings?.authorizedStaffEmails || [])
+      : [];
+    return [...aclEmails, ...settingsEmails];
+  }
 
-  const aclEmails = aclSnap.exists ? (aclSnap.data()?.authorizedStaffEmails || []) : [];
-  const settingsEmails = settingsSnap.exists
-    ? (settingsSnap.data()?.clinicSettings?.authorizedStaffEmails || [])
-    : [];
+  let emails;
+  try {
+    emails = await readStaffEmails(getAdminDb());
+  } catch (err) {
+    if (isQuotaExhaustedError(err) && isBackupDbConfigured()) {
+      emails = await readStaffEmails(getBackupAdminDb());
+    } else {
+      throw err;
+    }
+  }
 
-  return [...aclEmails, ...settingsEmails].some(
+  return emails.some(
     (entry) => String(entry).trim().toLowerCase() === clean
   );
 }
