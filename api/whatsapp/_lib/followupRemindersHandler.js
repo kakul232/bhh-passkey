@@ -188,7 +188,11 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       });
     }
 
-    const snap = await db.collection('appointments').get();
+    // Cap daily cron reads to configured max overdue window + 180d (covers up to 6-month Rx follow-ups)
+    const maxOverdueDays = configuredDays.reduce((max, d) => (d < 0 ? Math.max(max, Math.abs(d)) : max), 0);
+    const lookbackDays = maxOverdueDays + 180;
+    const cutoffIso = addDaysIso(todayIst, -lookbackDays);
+    const snap = await db.collection('appointments').where('date', '>=', cutoffIso).get();
     const byPhone = new Map();
 
     snap.docs.forEach((docSnap) => {
@@ -361,6 +365,8 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       ok: true,
       job: 'followup',
       todayIst,
+      cutoffIso,
+      lookbackDays,
       configuredDays,
       dryRun,
       matched,

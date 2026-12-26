@@ -96,6 +96,7 @@ function createMockDb(initial = {}) {
                   .filter(([, apt]) => filters.every(({ field: f, op: o, value: v }) => {
                     if (o === '==') return apt[f] === v;
                     if (o === '<=') return typeof apt[f] === 'string' && apt[f] <= v;
+                    if (o === '>=') return typeof apt[f] === 'string' && apt[f] >= v;
                     return false;
                   }))
                   .map(([id, apt]) => ({
@@ -103,7 +104,15 @@ function createMockDb(initial = {}) {
                     data: () => apt,
                     ref: {
                       async update(patch) {
-                        store.appointments[id] = { ...store.appointments[id], ...patch };
+                        const target = store.appointments[id];
+                        for (const [k, v] of Object.entries(patch)) {
+                          if (k.includes('.')) {
+                            const [root, leaf] = k.split('.');
+                            target[root] = { ...(target[root] || {}), [leaf]: v };
+                          } else {
+                            target[k] = v;
+                          }
+                        }
                       }
                     }
                   }));
@@ -1123,6 +1132,84 @@ test('process-followup-reminders honors custom whatsappFollowupReminderDays and 
     assert.equal(resEmpty.statusCode, 200);
     assert.equal(resEmpty.body.skipped, true);
     assert.equal(resEmpty.body.reason, 'no_reminder_days_configured');
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
+  }
+});
+
+test('process-followup-reminders date-bounds appointments query via where(date >= cutoffIso)', async () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_CRON_SECRET = 'cron-secret-bound';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'followup', template: 'follow_up_as', lang: 'en' }
+  ]);
+
+  const fixedNow = new Date('2026-12-26T04:30:00.000Z'); // 10:00 AM IST
+  const db = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoFollowupEnabled: true,
+        whatsappFollowupReminderDays: [0, -7]
+      }
+    },
+    appointments: {
+      'BHH-RECENT-DUE': {
+        id: 'BHH-RECENT-DUE',
+        patientName: 'Recent Patient',
+        patientPhone: '9200000001',
+        date: '2026-12-19', // +7 = 2026-12-26 (due today)
+        status: 'Completed',
+        prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+      },
+      'BHH-ANCIENT': {
+        id: 'BHH-ANCIENT',
+        patientName: 'Ancient Patient',
+        patientPhone: '9200000002',
+        date: '2024-01-01',
+        status: 'Completed',
+        prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+      }
+    }
+  });
+
+  const capturedFilters = [];
+  const origCollection = db.collection.bind(db);
+  db.collection = (name) => {
+    const col = origCollection(name);
+    if (name === 'appointments') {
+      const origWhere = col.where.bind(col);
+      col.where = (f, op, val) => {
+        capturedFilters.push({ f, op, val });
+        return origWhere(f, op, val);
+      };
+    }
+    return col;
+  };
+
+  try {
+    const res = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-secret-bound' },
+        body: { job: 'followup', dryRun: true }
+      },
+      res,
+      { db, now: fixedNow }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.lookbackDays, 187); // maxOverdue(7) + 180
+    assert.equal(res.body.cutoffIso, '2026-06-22');
+    assert.deepEqual(capturedFilters, [{ f: 'date', op: '>=', val: '2026-06-22' }]);
+    assert.equal(res.body.matched, 1);
+    assert.equal(res.body.preview[0].bookingId, 'BHH-RECENT-DUE');
   } finally {
     if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
