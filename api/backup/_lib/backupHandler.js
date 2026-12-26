@@ -157,32 +157,45 @@ function shouldCheckSubcollections(collectionId, docData, deepScan) {
 export async function exportCollection(collectionRef, { deepScan = false } = {}) {
   const snapshot = await collectionRef.get();
   const documents = {};
+  const subFetchTasks = [];
 
   for (const docSnap of snapshot.docs) {
     const rawData = docSnap.data();
     const scanPlan = shouldCheckSubcollections(collectionRef.id, rawData, deepScan);
-    const exportedSubcollections = {};
+    documents[docSnap.id] = { data: serializeFirestoreValue(rawData) };
 
     if (scanPlan.mode === 'list' && typeof docSnap.ref?.listCollections === 'function') {
-      const subcollections = await docSnap.ref.listCollections();
-      for (const subCol of subcollections) {
-        exportedSubcollections[subCol.id] = await exportCollection(subCol, { deepScan });
-      }
+      subFetchTasks.push(
+        (async () => {
+          const subcollections = await docSnap.ref.listCollections();
+          const subEntries = await Promise.all(
+            subcollections.map(async (subCol) => [subCol.id, await exportCollection(subCol, { deepScan })])
+          );
+          if (subEntries.length > 0) {
+            documents[docSnap.id].subcollections = Object.fromEntries(subEntries);
+          }
+        })()
+      );
     } else if (scanPlan.mode === 'known' && typeof docSnap.ref?.collection === 'function') {
-      for (const subName of scanPlan.names) {
-        const subDocs = await exportCollection(docSnap.ref.collection(subName), { deepScan });
-        if (Object.keys(subDocs).length > 0) {
-          exportedSubcollections[subName] = subDocs;
-        }
-      }
+      subFetchTasks.push(
+        (async () => {
+          const subEntries = await Promise.all(
+            scanPlan.names.map(async (subName) => [
+              subName,
+              await exportCollection(docSnap.ref.collection(subName), { deepScan })
+            ])
+          );
+          const nonEmpty = subEntries.filter(([, subDocs]) => Object.keys(subDocs).length > 0);
+          if (nonEmpty.length > 0) {
+            documents[docSnap.id].subcollections = Object.fromEntries(nonEmpty);
+          }
+        })()
+      );
     }
+  }
 
-    documents[docSnap.id] = {
-      data: serializeFirestoreValue(rawData),
-      ...(Object.keys(exportedSubcollections).length > 0
-        ? { subcollections: exportedSubcollections }
-        : {})
-    };
+  if (subFetchTasks.length > 0) {
+    await Promise.all(subFetchTasks);
   }
 
   return documents;
@@ -198,7 +211,11 @@ async function upsertGitHubRepoFile({ repo, token, path, contentBuffer, message,
   };
 
   let existingSha = null;
-  const getRes = await fetchImpl(apiBase, { method: 'GET', headers });
+  const getRes = await fetchImpl(apiBase, {
+    method: 'GET',
+    headers,
+    signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(15000) : undefined
+  });
   if (getRes.ok) {
     const existingJson = await getRes.json().catch(() => null);
     if (existingJson?.sha) existingSha = existingJson.sha;
@@ -212,6 +229,7 @@ async function upsertGitHubRepoFile({ repo, token, path, contentBuffer, message,
   const putRes = await fetchImpl(apiBase, {
     method: 'PUT',
     headers,
+    signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(25000) : undefined,
     body: JSON.stringify({
       message,
       content: contentBuffer.toString('base64'),
@@ -300,6 +318,7 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
   }
 
   try {
+    const t0 = Date.now();
     const db = deps.db || getAdminDb();
     const fetchImpl = deps.fetchImpl || fetch;
     const now = deps.now instanceof Date ? deps.now : new Date();
@@ -311,13 +330,21 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
     const collectionCounts = {};
     let totalDocuments = 0;
 
-    for (const colRef of rootCollections) {
-      const docs = await exportCollection(colRef, { deepScan });
+    // Export all root collections in parallel (avoids sequential cross-region RTT stacking)
+    const exportedEntries = await Promise.all(
+      rootCollections.map(async (colRef) => {
+        const docs = await exportCollection(colRef, { deepScan });
+        return [colRef.id, docs];
+      })
+    );
+
+    for (const [colId, docs] of exportedEntries) {
       const count = Object.keys(docs).length;
-      collectionsData[colRef.id] = docs;
-      collectionCounts[colRef.id] = count;
+      collectionsData[colId] = docs;
+      collectionCounts[colId] = count;
       totalDocuments += count;
     }
+    const exportMs = Date.now() - t0;
 
     const exportedAtUtc = now.toISOString();
     const payload = {
@@ -333,11 +360,15 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
       collections: collectionsData
     };
 
+    const tCompress = Date.now();
     const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
     const plainSha256 = sha256Hex(jsonBuffer);
-    const gzipBuffer = zlib.gzipSync(jsonBuffer, { level: zlib.constants.Z_BEST_COMPRESSION });
+    // Use Z_BEST_SPEED (level 1) so serverless backup finishes fast well under the 60s cap;
+    // still fully standard gzip & compatible with homeo/scripts/restore-firestore.js.
+    const gzipBuffer = zlib.gzipSync(jsonBuffer, { level: zlib.constants.Z_BEST_SPEED });
     const encryptedBuffer = encryptBuffer(gzipBuffer, encryptionKey);
     const artifactSha256 = sha256Hex(encryptedBuffer);
+    const packMs = Date.now() - tCompress;
 
     const baseName = `${projectId}-${ist.dateStr}-IST`;
     const backupFileName = `${baseName}.json.gz.enc`;
@@ -362,11 +393,17 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
       collectionCounts
     };
 
+    console.log(
+      `[backup] export=${exportMs}ms pack=${packMs}ms docs=${totalDocuments} raw=${jsonBuffer.length}B gz=${gzipBuffer.length}B enc=${encryptedBuffer.length}B dryRun=${dryRun}`
+    );
+
     if (!dryRun) {
+      const tUpload = Date.now();
       const targetDir = `${ist.year}/${ist.month}`;
       const commitMessage = `chore(backup): nightly Firestore backup ${ist.dateStr} IST`;
       const manifestBuffer = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
 
+      // Sequential PUTs to avoid GitHub branch head 409 conflicts
       await upsertGitHubRepoFile({
         repo: backupRepo,
         token: backupRepoToken,
@@ -384,7 +421,9 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
         message: commitMessage,
         fetchImpl
       });
+      const uploadMs = Date.now() - tUpload;
 
+      const tAudit = Date.now();
       const auditId = `backup_${ist.dateStr}_${crypto.randomUUID().slice(0, 8)}`;
       await db.collection('audit_logs').doc(auditId).set({
         id: auditId,
@@ -403,6 +442,7 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
         artifactSha256,
         status: 'SUCCESS'
       });
+      console.log(`[backup] upload=${uploadMs}ms audit=${Date.now() - tAudit}ms total=${Date.now() - t0}ms`);
 
       return res.status(200).json({
         ok: true,
@@ -410,14 +450,16 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
         backupPath: `${targetDir}/${backupFileName}`,
         manifestPath: `${targetDir}/${manifestFileName}`,
         auditId,
-        manifest
+        manifest,
+        timingsMs: { exportMs, packMs, uploadMs, totalMs: Date.now() - t0 }
       });
     }
 
     return res.status(200).json({
       ok: true,
       dryRun: true,
-      manifest
+      manifest,
+      timingsMs: { exportMs, packMs, totalMs: Date.now() - t0 }
     });
   } catch (err) {
     const status = err?.statusCode || 500;
