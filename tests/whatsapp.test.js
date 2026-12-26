@@ -406,7 +406,7 @@ test('process-followup-reminders triggers for +1, 0, -1, -7 days, skips rebooked
         'https://barmanhomoeohall.in/whatsapp/followup-reminder.jpg'
       );
       const btnParam = payload.template.components[2].parameters[0].text;
-      assert.match(btnParam, /^\?type=followup&caseId=BHH-FU-/);
+      assert.match(btnParam, /^followup\/BHH-FU-/);
       assert.equal(btnParam.includes('&t='), false);
     }
 

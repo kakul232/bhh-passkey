@@ -316,13 +316,14 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '', cl
 }
 
 /**
- * Build Meta template components for daily follow-up reminder (`bhh_followup_as`).
- * URL button opens /booking pre-selected as Follow-up with previous Booking ID (no token/PHI in URL).
+ * Build Meta template components for daily follow-up reminder (`bhh_followup_as` / `follow_up_as`).
+ * URL button base is https://barmanhomoeohall.in/booking/{{1}}
+ * so suffix `followup/<bookingId>` opens /booking/followup/<bookingId> (no token/PHI in URL).
  */
 export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr, rxShareToken = '', clinicSettings = {}) {
   const bookingId = String(apt.id || '').trim();
   const formattedTargetDate = formatClinicDate(targetDateStr, clinicSettings);
-  const urlSuffix = `?type=followup&caseId=${encodeURIComponent(bookingId)}`;
+  const urlSuffix = `followup/${encodeURIComponent(bookingId)}`;
   const feedbackToken = String(rxShareToken || apt.rxShareToken || '').trim();
   const feedbackUrlSuffix = feedbackToken
     ? `${encodeURIComponent(bookingId)}^${encodeURIComponent(feedbackToken)}`
