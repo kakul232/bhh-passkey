@@ -320,3 +320,70 @@ test('failover/migrate supports dryRun, conflict-safe merge, slot union, and cle
   assert.deepEqual(primaryDb._store.get('booked_slots').get('2026-12-28').slots, ['09:00 AM', '10:00 AM']);
   assert.equal(backupDb._store.get('appointments').get('BHH-2026-30002')._failoverPendingSync, false);
 });
+
+test('failover/appointment-update lets doctor & attendance modify appointments, enforces staff allowlist, and swaps slots', async () => {
+  const backupDb = createInMemoryDb({
+    booked_slots: {
+      '2026-12-28': { date: '2026-12-28', slots: ['09:00 AM'] },
+      '2026-12-29': { date: '2026-12-29', slots: [] }
+    },
+    appointments: {
+      'BHH-2026-40001': {
+        id: 'BHH-2026-40001',
+        patientName: 'Maya Das',
+        patientPhone: '9876543210',
+        date: '2026-12-28',
+        timeSlot: '09:00 AM',
+        status: 'Confirmed'
+      }
+    }
+  });
+
+  // Attendance staff blocked from modifying doctor-only clinical fields
+  const staffBlockedRes = createMockRes();
+  await handleFailoverRequest(
+    {
+      method: 'POST',
+      query: { action: 'appointment-update' },
+      headers: { authorization: 'Bearer staff-tok' },
+      body: { appointmentId: 'BHH-2026-40001', updates: { consultation: { remedy: 'Arnica' } } }
+    },
+    staffBlockedRes,
+    {
+      backupDb,
+      backupConfigured: true,
+      verifyBearerToken: async () => ({ email: 'desk@example.com' }),
+      isAuthorizedDoctorEmail: () => false,
+      isAuthorizedForPortal: async () => true
+    }
+  );
+  assert.equal(staffBlockedRes.statusCode, 403);
+
+  // Attendance staff CAN reschedule & mark arrived with atomic slot swap
+  const staffOkRes = createMockRes();
+  await handleFailoverRequest(
+    {
+      method: 'POST',
+      query: { action: 'appointment-update' },
+      headers: { authorization: 'Bearer staff-tok' },
+      body: {
+        appointmentId: 'BHH-2026-40001',
+        updates: { date: '2026-12-29', timeSlot: '11:00 AM', status: 'In-Waiting', notes: 'Called to shift' }
+      }
+    },
+    staffOkRes,
+    {
+      backupDb,
+      backupConfigured: true,
+      verifyBearerToken: async () => ({ email: 'desk@example.com' }),
+      isAuthorizedDoctorEmail: () => false,
+      isAuthorizedForPortal: async () => true
+    }
+  );
+  assert.equal(staffOkRes.statusCode, 200);
+  assert.equal(staffOkRes.body.appointment.date, '2026-12-29');
+  assert.equal(staffOkRes.body.appointment.timeSlot, '11:00 AM');
+  assert.equal(backupDb._store.get('appointments').get('BHH-2026-40001')._failoverPendingSync, true);
+  assert.deepEqual(backupDb._store.get('booked_slots').get('2026-12-28').slots, []);
+  assert.deepEqual(backupDb._store.get('booked_slots').get('2026-12-29').slots, ['11:00 AM']);
+});

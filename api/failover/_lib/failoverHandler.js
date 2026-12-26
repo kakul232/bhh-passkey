@@ -35,6 +35,16 @@ const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const BOOKING_ID_REGEX = /^BHH-\d{4}-\d{5}$|^BHH-\d{5,12}$/;
 const BATCH_LIMIT = 400;
 
+const STAFF_EDITABLE_FIELDS = new Set([
+  'status', 'subStatus', 'date', 'timeSlot', 'previousSlot', 'rescheduledAt', 'rescheduleReason',
+  'vitals', 'arrivedAt', 'checkedInAt', 'heldAt', 'notes', 'updatedAt',
+  'cancellationReason', 'cancelledAt',
+  'height', 'heightUnit', 'weight', 'weightUnit', 'temperature', 'bloodPressure', 'bp', 'bmi', 'bmiCategory',
+  'patientName', 'patientPhone', 'patientAge', 'patientGender', 'patientAddress', 'patientEmail', 'chiefComplaint',
+  'type', 'parentAppointmentId', 'legacyCaseRef',
+  'rxShareToken', 'rxShareTokenCreatedAt'
+]);
+
 let statusCache = { data: null, fetchedAt: 0 };
 
 export function resetFailoverStatusCache() {
@@ -434,6 +444,174 @@ async function handleRegister(req, res, deps) {
   });
 }
 
+async function handleAppointmentUpdate(req, res, deps) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+  const actor = await requireStaffOrDoctor(req, deps, 'attendance');
+  if (!checkBackupConfigured(deps)) {
+    return res.status(503).json({ error: 'Backup storage is not ready yet.' });
+  }
+
+  const body = parseJsonBody(req);
+  const appointmentId = String(body?.appointmentId || '').trim();
+  if (!appointmentId || appointmentId.length > 32) {
+    return res.status(400).json({ error: 'Valid appointmentId is required.' });
+  }
+
+  const rawUpdates = body?.updates && typeof body.updates === 'object' ? body.updates : null;
+  if (!rawUpdates || Object.keys(rawUpdates).length === 0) {
+    return res.status(400).json({ error: 'No updates provided.' });
+  }
+
+  // Strip internal failover fields; enforce staff field allowlist matching firestore.rules
+  const sanitizedUpdates = {};
+  for (const [k, v] of Object.entries(rawUpdates)) {
+    if (k.startsWith('_failover')) continue;
+    if (!actor.isDoctor && !STAFF_EDITABLE_FIELDS.has(k)) {
+      const err = new Error(`Field "${k}" can only be changed by the doctor.`);
+      err.statusCode = 403;
+      throw err;
+    }
+    sanitizedUpdates[k] = v;
+  }
+
+  if (Object.keys(sanitizedUpdates).length === 0) {
+    return res.status(400).json({ error: 'No valid updates provided.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const backupDb = getBackupDb(deps);
+  const aptRef = backupDb.collection('appointments').doc(appointmentId);
+  const existingSnap = await aptRef.get();
+  const snapshot = body?.appointmentSnapshot && typeof body.appointmentSnapshot === 'object'
+    ? stripFailoverMeta(body.appointmentSnapshot)
+    : {};
+  const baseData = existingSnap.exists ? existingSnap.data() : snapshot;
+
+  const oldDate = String(baseData.date || '').trim();
+  const oldSlot = String(baseData.timeSlot || '').trim();
+  const newDate = sanitizedUpdates.date ? String(sanitizedUpdates.date).trim() : oldDate;
+  const newSlot = sanitizedUpdates.timeSlot ? String(sanitizedUpdates.timeSlot).trim() : oldSlot;
+  const slotChanged = Boolean(newDate && newSlot && (newDate !== oldDate || newSlot !== oldSlot));
+  const becomingCancelled = sanitizedUpdates.status === 'Cancelled' && baseData.status !== 'Cancelled';
+
+  if (slotChanged && !DATE_REGEX.test(newDate)) {
+    return res.status(400).json({ error: 'Valid appointment date is required.' });
+  }
+
+  const mergedApt = {
+    ...baseData,
+    ...sanitizedUpdates,
+    id: appointmentId,
+    updatedAt: nowIso,
+    _failoverPendingSync: true,
+    _failoverUpdatedAt: nowIso
+  };
+
+  await backupDb.runTransaction(async (tx) => {
+    let newSlotSnap = null;
+    let oldSlotSnap = null;
+    const newSlotRef = slotChanged ? backupDb.collection('booked_slots').doc(newDate) : null;
+    const oldSlotRef = (slotChanged || becomingCancelled) && DATE_REGEX.test(oldDate) && oldSlot
+      ? backupDb.collection('booked_slots').doc(oldDate)
+      : null;
+
+    if (newSlotRef) newSlotSnap = await tx.get(newSlotRef);
+    if (oldSlotRef && (!newSlotRef || oldDate !== newDate)) {
+      oldSlotSnap = await tx.get(oldSlotRef);
+    }
+
+    if (newSlotRef) {
+      const currentNewSlots = newSlotSnap?.exists && Array.isArray(newSlotSnap.data()?.slots)
+        ? newSlotSnap.data().slots
+        : [];
+      if (currentNewSlots.includes(newSlot)) {
+        const err = new Error('This time slot is already booked. Please pick another time.');
+        err.statusCode = 409;
+        err.code = 'SLOT_TAKEN';
+        throw err;
+      }
+      let nextNewSlots = [...currentNewSlots, newSlot];
+      if (oldDate === newDate && oldSlot) {
+        nextNewSlots = nextNewSlots.filter((s) => s !== oldSlot);
+      }
+      tx.set(newSlotRef, {
+        date: newDate,
+        slots: nextNewSlots,
+        updatedAt: nowIso,
+        _failoverPendingSync: true,
+        _failoverUpdatedAt: nowIso
+      }, { merge: true });
+    }
+
+    if (oldSlotRef && (!newSlotRef || oldDate !== newDate)) {
+      const currentOldSlots = oldSlotSnap?.exists && Array.isArray(oldSlotSnap.data()?.slots)
+        ? oldSlotSnap.data().slots
+        : [];
+      const nextOldSlots = currentOldSlots.filter((s) => s !== oldSlot);
+      if (nextOldSlots.length !== currentOldSlots.length) {
+        tx.set(oldSlotRef, {
+          date: oldDate,
+          slots: nextOldSlots,
+          updatedAt: nowIso,
+          _failoverPendingSync: true,
+          _failoverUpdatedAt: nowIso
+        }, { merge: true });
+      }
+    }
+
+    tx.set(aptRef, mergedApt, { merge: true });
+  });
+
+  // Best-effort patient summary update when demographic fields change
+  const demographicKeys = ['patientName', 'patientPhone', 'patientAge', 'patientGender', 'patientAddress', 'patientEmail'];
+  if (demographicKeys.some((k) => k in sanitizedUpdates)) {
+    const phoneKey = normalizePhone10(mergedApt.patientPhone);
+    if (phoneKey.length === 10) {
+      backupDb.collection('patients').doc(phoneKey).set({
+        phoneKey,
+        patientName: mergedApt.patientName || '',
+        patientPhone: phoneKey,
+        patientAge: mergedApt.patientAge || '',
+        patientGender: mergedApt.patientGender || '',
+        patientEmail: mergedApt.patientEmail || '',
+        patientAddress: mergedApt.patientAddress || '',
+        lastAppointmentId: appointmentId,
+        lastVisitDate: mergedApt.date || '',
+        updatedAt: nowIso,
+        _failoverPendingSync: true,
+        _failoverUpdatedAt: nowIso
+      }, { merge: true }).catch(() => {});
+    }
+  }
+
+  return res.status(200).json({
+    ok: true,
+    source: 'backup',
+    appointmentId,
+    appointment: stripFailoverMeta(mergedApt),
+    updatedAt: nowIso
+  });
+}
+
+async function handleAppointmentsList(req, res, deps) {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+  await requireStaffOrDoctor(req, deps, 'attendance');
+  if (!checkBackupConfigured(deps)) {
+    return res.status(503).json({ error: 'Backup storage is not ready yet.' });
+  }
+
+  const snap = await getBackupDb(deps)
+    .collection('appointments')
+    .where('_failoverPendingSync', '==', true)
+    .get();
+  const appointments = (snap.docs || []).map((d) => ({ id: d.id, ...stripFailoverMeta(d.data()) }));
+  return res.status(200).json({ ok: true, source: 'backup', appointments });
+}
+
 async function handlePrescription(req, res, deps) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -759,6 +937,10 @@ export async function handleFailoverRequest(req, res, deps = {}) {
         return await handleSlots(req, res, deps);
       case 'register':
         return await handleRegister(req, res, deps);
+      case 'appointment-update':
+        return await handleAppointmentUpdate(req, res, deps);
+      case 'appointments':
+        return await handleAppointmentsList(req, res, deps);
       case 'prescription':
         return await handlePrescription(req, res, deps);
       case 'shared-rx':
