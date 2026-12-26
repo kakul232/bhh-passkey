@@ -1,7 +1,7 @@
 import crypto, { timingSafeEqual } from 'node:crypto';
 import zlib from 'node:zlib';
 import { GeoPoint, Timestamp } from 'firebase-admin/firestore';
-import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
+import { getAdminDb, handleCors } from '../../_lib/passkeyServer.js';
 
 const ENCRYPTION_MAGIC = Buffer.from('BHBAK1', 'utf8'); // 6 bytes (compatible with homeo/scripts/restore-firestore.js)
 const SALT_LENGTH = 16;
@@ -204,7 +204,9 @@ async function upsertGitHubRepoFile({ repo, token, path, contentBuffer, message,
     if (existingJson?.sha) existingSha = existingJson.sha;
   } else if (getRes.status !== 404) {
     const errText = await getRes.text().catch(() => '');
-    throw new Error(`GitHub lookup failed (${getRes.status}) for ${path}: ${errText.slice(0, 200)}`);
+    const err = new Error(`GitHub lookup failed (${getRes.status}) for ${repo}/${path}: ${errText.slice(0, 200)}`);
+    err.statusCode = 502;
+    throw err;
   }
 
   const putRes = await fetchImpl(apiBase, {
@@ -219,7 +221,9 @@ async function upsertGitHubRepoFile({ repo, token, path, contentBuffer, message,
 
   if (!putRes.ok) {
     const errText = await putRes.text().catch(() => '');
-    throw new Error(`GitHub upload failed (${putRes.status}) for ${path}: ${errText.slice(0, 200)}`);
+    const err = new Error(`GitHub upload failed (${putRes.status}) for ${repo}/${path}: ${errText.slice(0, 200)}`);
+    err.statusCode = 502;
+    throw err;
   }
 
   return putRes.json().catch(() => ({}));
@@ -270,12 +274,20 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
     });
   }
 
+  let parsedBody = {};
+  try {
+    if (req.body && typeof req.body === 'object') parsedBody = req.body;
+    else if (typeof req.body === 'string' && req.body.trim()) parsedBody = JSON.parse(req.body);
+  } catch {
+    parsedBody = {};
+  }
+
   const dryRun =
-    String(req.body?.dryRun ?? req.query?.dryRun ?? '').toLowerCase() === 'true' ||
-    req.body?.dryRun === true;
+    String(parsedBody.dryRun ?? req.query?.dryRun ?? '').toLowerCase() === 'true' ||
+    parsedBody.dryRun === true;
   const deepScan =
-    String(req.body?.deepScan ?? req.query?.deepScan ?? '').toLowerCase() === 'true' ||
-    req.body?.deepScan === true;
+    String(parsedBody.deepScan ?? req.query?.deepScan ?? '').toLowerCase() === 'true' ||
+    parsedBody.deepScan === true;
 
   const backupRepo = String(deps.backupRepo ?? process.env.BACKUP_REPO ?? '').trim();
   const backupRepoToken = String(deps.backupRepoToken ?? process.env.BACKUP_REPO_TOKEN ?? '').trim();
@@ -408,6 +420,10 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
       manifest
     });
   } catch (err) {
-    return sendError(res, err, 'Database backup failed.');
+    const status = err?.statusCode || 500;
+    return res.status(status).json({
+      ok: false,
+      error: err?.message || 'Database backup failed.'
+    });
   }
 }
