@@ -320,11 +320,21 @@ export function buildFeedbackComponents(apt, rxShareToken, templateName = '', cl
  * URL button base is https://barmanhomoeohall.in/booking/{{1}}
  * so suffix `followup/<bookingId>` opens /booking/followup/<bookingId> (no token/PHI in URL).
  */
-export function buildFollowupReminderComponents(apt, statusLabel, targetDateStr, rxShareToken = '', clinicSettings = {}) {
+export function buildFollowupReminderComponents(
+  apt,
+  statusLabel,
+  targetDateStr,
+  rxShareToken = '',
+  clinicSettings = {},
+  options = {}
+) {
   const bookingId = String(apt.id || '').trim();
   const formattedTargetDate = formatClinicDate(targetDateStr, clinicSettings);
   const urlSuffix = `followup/${encodeURIComponent(bookingId)}`;
-  const feedbackToken = String(rxShareToken || apt.rxShareToken || '').trim();
+  const includeFeedbackButton = options.includeFeedbackButton !== undefined
+    ? Boolean(options.includeFeedbackButton)
+    : String(process.env.WHATSAPP_FOLLOWUP_HAS_FEEDBACK_BUTTON ?? 'false').trim().toLowerCase() === 'true';
+  const feedbackToken = includeFeedbackButton ? String(rxShareToken || apt.rxShareToken || '').trim() : '';
   const feedbackUrlSuffix = feedbackToken
     ? `${encodeURIComponent(bookingId)}^${encodeURIComponent(feedbackToken)}`
     : '';

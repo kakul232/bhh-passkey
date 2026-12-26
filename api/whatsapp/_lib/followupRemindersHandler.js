@@ -18,11 +18,16 @@ export const MIN_FOLLOWUP_REMINDER_DAY = -90;
 export const MAX_FOLLOWUP_REMINDER_DAY = 90;
 
 export const FOLLOWUP_TRIGGER_BUCKETS = {
-  1: { key: 'due_tomorrow', label: 'অহাকালি (আগন্তুক ১ দিন)' },
-  0: { key: 'due_today', label: 'আজি' },
-  '-1': { key: 'overdue_1d', label: "১ দিন উকলি গ'ল" },
-  '-7': { key: 'overdue_7d', label: "৭ দিন উকলি গ'ল" }
+  1: { key: 'due_tomorrow', label: 'অহাকালি (আগন্তুক ১ দিন)', enLabel: 'Due Tomorrow' },
+  0: { key: 'due_today', label: 'আজি', enLabel: 'Due Today' },
+  '-1': { key: 'overdue_1d', label: "১ দিন উকলি গ'ল", enLabel: 'Overdue 1 Day' },
+  '-7': { key: 'overdue_7d', label: "৭ দিন উকলি গ'ল", enLabel: 'Overdue 7 Days' }
 };
+
+function isAssameseTemplate(languageCode = '', templateName = '') {
+  return /^as\b|_as$/i.test(String(languageCode || '').trim())
+    || /_as$/i.test(String(templateName || '').trim());
+}
 
 const ASSAMESE_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
 
@@ -57,13 +62,15 @@ export function buildFollowupBucketMeta(daysRemaining) {
   if (daysRemaining > 1) {
     return {
       key: `due_in_${daysRemaining}d`,
-      label: `আগন্তুক ${toAssameseDigits(daysRemaining)} দিন`
+      label: `আগন্তুক ${toAssameseDigits(daysRemaining)} দিন`,
+      enLabel: `Due in ${daysRemaining} Days`
     };
   }
   const overdue = Math.abs(daysRemaining);
   return {
     key: `overdue_${overdue}d`,
-    label: `${toAssameseDigits(overdue)} দিন উকলি গ'ল`
+    label: `${toAssameseDigits(overdue)} দিন উকলি গ'ল`,
+    enLabel: overdue === 1 ? 'Overdue 1 Day' : `Overdue ${overdue} Days`
   };
 }
 
@@ -282,17 +289,21 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       const batch = pendingJobs.slice(i, i + BATCH_SIZE);
       await Promise.all(batch.map(async ({ latest, latestApt, to, bucket, info, targets }) => {
         const rxShareToken = await ensureRxShareToken(db, latestApt);
-        const components = buildFollowupReminderComponents(
-          latestApt,
-          bucket.label,
-          info.targetDateStr,
-          rxShareToken,
-          clinicSettings
-        );
 
         let anySuccess = false;
         let allSkipped = true;
         for (const { templateName, languageCode } of targets) {
+          const statusLabel = isAssameseTemplate(languageCode, templateName)
+            ? bucket.label
+            : (bucket.enLabel || bucket.label);
+          const components = buildFollowupReminderComponents(
+            latestApt,
+            statusLabel,
+            info.targetDateStr,
+            rxShareToken,
+            clinicSettings
+          );
+
           const result = await sendTemplateMessage({
             to,
             templateName,
@@ -317,7 +328,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
               clinicSettings,
               languageCode,
               templateName,
-              statusLabel: bucket.label,
+              statusLabel,
               targetDateStr: info.targetDateStr
             }),
             status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),

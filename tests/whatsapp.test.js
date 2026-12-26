@@ -1140,10 +1140,99 @@ test('formatClinicDate and formatClinicTime honor all clinicSettings date/time f
   assert.equal(formatClinicTime('02:30 PM', { timeFormat: '12h' }), '02:30 PM');
   assert.equal(formatClinicTime('02:30 PM', { timeFormat: '24h' }), '14:30');
   assert.equal(formatClinicTime('14:30', { timeFormat: '12h' }), '02:30 PM');
-  assert.equal(
-    formatClinicDateTime('2026-12-26', '02:30 PM', { dateFormat: 'DD MMM YYYY', timeFormat: '24h' }),
-    '26 Dec 2026 at 14:30'
-  );
+    assert.equal(
+      formatClinicDateTime('2026-12-26', '02:30 PM', { dateFormat: 'DD MMM YYYY', timeFormat: '24h' }),
+      '26 Dec 2026 at 14:30'
+    );
+  });
+
+test('process-followup-reminders sends English status label and single Follow-up Booking button for English template', async () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  const prevFbBtn = process.env.WHATSAPP_FOLLOWUP_HAS_FEEDBACK_BUTTON;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_CRON_SECRET = 'cron-secret-en';
+  delete process.env.WHATSAPP_FOLLOWUP_HAS_FEEDBACK_BUTTON;
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'followup', template: 'followup_reminder_en', lang: 'en_US' }
+  ]);
+
+  const fixedNow = new Date('2026-12-22T04:30:00.000Z');
+  const baseDb = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoFollowupEnabled: true,
+        whatsappFollowupReminderDays: [-1]
+      }
+    },
+    appointments: {
+      'BHH-EN-1': {
+        id: 'BHH-EN-1',
+        patientName: 'KAKUL',
+        patientPhone: '9200000001',
+        date: '2026-12-14', // +7 = 2026-12-21 (-1 day overdue)
+        status: 'Completed',
+        prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+      }
+    }
+  });
+
+  const origCollection = baseDb.collection.bind(baseDb);
+  baseDb.collection = (name) => {
+    const col = origCollection(name);
+    if (name === 'appointments') {
+      col.get = async () => ({
+        docs: Object.entries(baseDb.store.appointments).map(([id, data]) => ({
+          id,
+          data: () => data,
+          ref: { async update() {} }
+        }))
+      });
+    }
+    return col;
+  };
+
+  let sentPayload = null;
+  const fetchImpl = async (url, opts) => {
+    if (String(url).endsWith('/messages')) {
+      sentPayload = JSON.parse(opts.body);
+      return { ok: true, status: 200, async json() { return { messages: [{ id: 'wamid.en.1' }] }; } };
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  };
+
+  try {
+    const res = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-secret-en' },
+        body: { job: 'followup' }
+      },
+      res,
+      { db: baseDb, fetchImpl, now: fixedNow }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.sent, 1);
+    assert.equal(sentPayload.template.components[0].type, 'header');
+    assert.deepEqual(
+      sentPayload.template.components[1].parameters.map((p) => p.text),
+      ['KAKUL', 'Overdue 1 Day', '21/12/2026', 'BHH-EN-1']
+    );
+    const buttons = sentPayload.template.components.filter((c) => c.type === 'button');
+    assert.equal(buttons.length, 1);
+    assert.equal(buttons[0].index, '0');
+    assert.equal(buttons[0].parameters[0].text, 'followup/BHH-EN-1');
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
+    if (prevFbBtn === undefined) delete process.env.WHATSAPP_FOLLOWUP_HAS_FEEDBACK_BUTTON;
+    else process.env.WHATSAPP_FOLLOWUP_HAS_FEEDBACK_BUTTON = prevFbBtn;
+  }
 });
 
 test('process-feedback-queue GET ?action=pricing-analytics enforces doctor auth and aggregates Meta costs', async () => {
