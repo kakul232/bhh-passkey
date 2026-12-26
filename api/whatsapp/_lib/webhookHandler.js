@@ -1,4 +1,5 @@
-﻿import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServer.js';
+﻿import { createHash } from 'node:crypto';
+import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServer.js';
 import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
 import {
   formatMetaStatusError,
@@ -7,6 +8,42 @@ import {
   sendTemplateMessage,
   writeWhatsAppLog
 } from './metaClient.js';
+
+function toInboundLogDocId(messageId) {
+  const digest = createHash('sha256').update(String(messageId)).digest('hex').slice(0, 32);
+  return `wa_in_${digest}`;
+}
+
+/**
+ * Atomically claim an inbound webhook_inbound log doc by Meta messageId (wamid).
+ * Returns { duplicate: true } when Meta retries an already-processed message.
+ */
+async function claimInboundLog(db, entry) {
+  const messageId = entry?.messageId ? String(entry.messageId).trim() : '';
+  const logsCol = db.collection('whatsapp_logs');
+
+  if (messageId && typeof logsCol?.doc === 'function') {
+    const docRef = logsCol.doc(toInboundLogDocId(messageId));
+    if (typeof docRef?.create === 'function') {
+      try {
+        await docRef.create({
+          ...entry,
+          createdAt: new Date().toISOString()
+        });
+        return { duplicate: false };
+      } catch (err) {
+        const msg = String(err?.message || '');
+        if (err?.code === 6 || err?.code === 'already-exists' || /already exists/i.test(msg)) {
+          return { duplicate: true };
+        }
+        throw err;
+      }
+    }
+  }
+
+  await writeWhatsAppLog(db, entry);
+  return { duplicate: false };
+}
 
 /**
  * Meta Cloud API Webhook endpoint (WhatsApp + Facebook Page Messenger log-only):
@@ -120,7 +157,7 @@ export async function handleWebhook(req, res, deps = {}) {
           const mediaMimeType = mediaObj?.mime_type ? String(mediaObj.mime_type).trim() : null;
           const mediaFilename = msg.document?.filename ? String(msg.document.filename).trim().slice(0, 200) : null;
 
-          await writeWhatsAppLog(db, {
+          const { duplicate } = await claimInboundLog(db, {
             type: 'webhook_inbound',
             messageId: msg.id || null,
             from: msg.from || null,
@@ -131,6 +168,9 @@ export async function handleWebhook(req, res, deps = {}) {
             ...(mediaFilename ? { mediaFilename } : {}),
             timestamp: msg.timestamp || null
           });
+          if (duplicate) {
+            continue;
+          }
 
           const senderPhone = normalizeWhatsAppPhone(msg.from || '');
           const sanitizedPreview = (text || `[${msg.type || 'media'} message]`)
@@ -149,7 +189,7 @@ export async function handleWebhook(req, res, deps = {}) {
 
             if (subSnap.docs.length > 0) {
               const fcmPayload = {
-                title: `New WhatsApp â€” ${senderPhone || 'Patient'}`,
+                title: `New WhatsApp — ${senderPhone || 'Patient'}`,
                 body: sanitizedPreview.slice(0, 140),
                 url: '/doctor/messages',
                 tag: `bhh-wa-inbound-${msg.id || senderPhone || Date.now()}`,
@@ -157,63 +197,70 @@ export async function handleWebhook(req, res, deps = {}) {
               };
               const fcmApt = { id: '', patientName: '', patientPhone: senderPhone };
 
-              for (const docSnap of subSnap.docs) {
-                const sub = docSnap.data() || {};
-                const fcmToken = String(sub.fcmToken || '').trim();
-                if (!fcmToken) continue;
-                const pushRes = await sendFcmPatientPush({
-                  messaging,
-                  fcmToken,
-                  payload: fcmPayload,
-                  apt: fcmApt
-                });
-                if (pushRes.invalidToken) {
-                  await docSnap.ref.delete().catch(() => {});
-                }
-              }
+              await Promise.allSettled(
+                subSnap.docs.map(async (docSnap) => {
+                  const sub = docSnap.data() || {};
+                  const fcmToken = String(sub.fcmToken || '').trim();
+                  if (!fcmToken) return;
+                  const pushRes = await sendFcmPatientPush({
+                    messaging,
+                    fcmToken,
+                    payload: fcmPayload,
+                    apt: fcmApt
+                  });
+                  if (pushRes.invalidToken) {
+                    await docSnap.ref.delete().catch(() => {});
+                  }
+                })
+              );
             }
           } catch (pushErr) {
             console.warn('[whatsapp webhook] FCM push failed:', pushErr?.message || pushErr);
           }
 
           // Optional auto-forward inbound patient reply to clinic/doctor WhatsApp number from Clinic Settings
-          const clinicSettings = await getClinicSettings(db);
-          const forwardToRaw = String(
-            clinicSettings?.whatsappForwardToPhone ||
-            process.env.WHATSAPP_FORWARD_TO_PHONE ||
-            ''
-          ).trim();
-          const forwardTo = normalizeWhatsAppPhone(forwardToRaw);
-          if (forwardTo && senderPhone && forwardTo !== senderPhone) {
-            const templateName = (process.env.WHATSAPP_INBOUND_TEMPLATE || 'patient_responds_en').trim();
-            const languageCode = (process.env.WHATSAPP_INBOUND_LANG || 'en').trim();
+          // Wrapped in try/catch so a forwarding error never fails webhook ACK and causes Meta retries
+          try {
+            const clinicSettings = await getClinicSettings(db);
+            const forwardToRaw = String(
+              clinicSettings?.whatsappForwardToPhone ||
+              process.env.WHATSAPP_FORWARD_TO_PHONE ||
+              ''
+            ).trim();
+            const forwardTo = normalizeWhatsAppPhone(forwardToRaw);
+            if (forwardTo && senderPhone && forwardTo !== senderPhone) {
+              const templateName = (process.env.WHATSAPP_INBOUND_TEMPLATE || 'patient_responds_en').trim();
+              const languageCode = (process.env.WHATSAPP_INBOUND_LANG || 'en').trim();
 
-            const fwdResult = await sendTemplateMessage({
-              to: forwardTo,
-              templateName,
-              languageCode,
-              components: [
-                {
-                  type: 'body',
-                  parameters: [
-                    { type: 'text', text: senderPhone },
-                    { type: 'text', text: sanitizedPreview }
-                  ]
-                }
-              ],
-              fetchImpl
-            });
+              const fwdResult = await sendTemplateMessage({
+                to: forwardTo,
+                templateName,
+                languageCode,
+                components: [
+                  {
+                    type: 'body',
+                    parameters: [
+                      { type: 'text', text: senderPhone },
+                      { type: 'text', text: sanitizedPreview }
+                    ]
+                  }
+                ],
+                fetchImpl
+              });
 
-            await writeWhatsAppLog(db, {
-              type: 'inbound_forward',
-              to: forwardTo,
-              from: senderPhone,
-              templateName,
-              languageCode,
-              status: fwdResult.ok ? 'sent' : (fwdResult.skipped ? 'skipped' : 'failed'),
-              messageId: fwdResult.messageId || null,
-              error: fwdResult.error || fwdResult.reason || null
-            });
+              await writeWhatsAppLog(db, {
+                type: 'inbound_forward',
+                to: forwardTo,
+                from: senderPhone,
+                templateName,
+                languageCode,
+                status: fwdResult.ok ? 'sent' : (fwdResult.skipped ? 'skipped' : 'failed'),
+                messageId: fwdResult.messageId || null,
+                error: fwdResult.error || fwdResult.reason || null
+              });
+            }
+          } catch (fwdErr) {
+            console.warn('[whatsapp webhook] auto-forward failed:', fwdErr?.message || fwdErr);
           }
         }
       }

@@ -14,13 +14,15 @@ const DEFAULT_ORIGINS = [
 
 const DEFAULT_DOCTOR_EMAILS = ['dr.barmanhomeohall@gmail.com', 'kakul232@gmail.com'];
 
+const BACKUP_APP_NAME = 'backup';
+
 /**
  * Initialize Firebase Admin SDK singleton using FIREBASE_SERVICE_ACCOUNT_JSON.
  */
 export function getFirebaseAdmin() {
-  const existing = getApps();
-  if (existing.length > 0) {
-    return existing[0];
+  const existing = getApps().find((a) => a.name === '[DEFAULT]');
+  if (existing) {
+    return existing;
   }
 
   const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
@@ -44,6 +46,67 @@ export function getAdminDb() {
 
 export function getAdminMessaging() {
   return getMessaging(getFirebaseAdmin());
+}
+
+/**
+ * Check whether the backup Firebase project service account is configured.
+ * Never throws or exposes credential contents.
+ */
+export function isBackupDbConfigured() {
+  const rawJson = String(process.env.FIREBASE_BACKUP_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!rawJson) return false;
+  try {
+    const parsed = JSON.parse(rawJson);
+    return Boolean(parsed?.project_id && parsed?.private_key && parsed?.client_email);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Initialize named Firebase Admin SDK singleton for backup project (barman-homoeo-hall-live-2).
+ */
+export function getBackupFirebaseAdmin() {
+  const existing = getApps().find((a) => a.name === BACKUP_APP_NAME);
+  if (existing) {
+    return existing;
+  }
+
+  const rawJson = String(process.env.FIREBASE_BACKUP_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!rawJson) {
+    const err = new Error('Backup database is not configured yet.');
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const serviceAccount = JSON.parse(rawJson);
+  return initializeApp(
+    {
+      credential: cert(serviceAccount)
+    },
+    BACKUP_APP_NAME
+  );
+}
+
+export function getBackupAdminDb() {
+  return getFirestore(getBackupFirebaseAdmin());
+}
+
+/**
+ * Detect Firestore quota-exhausted errors across Admin SDK (gRPC 8), REST (429), and client strings.
+ */
+export function isQuotaExhaustedError(err) {
+  if (!err) return false;
+  const code = err?.code;
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || err || '');
+  return (
+    code === 8 ||
+    code === 'resource-exhausted' ||
+    code === 'RESOURCE_EXHAUSTED' ||
+    status === 429 ||
+    /resource.?exhausted|quota exceeded|too many requests|\b429\b/i.test(msg)
+  );
 }
 
 /**

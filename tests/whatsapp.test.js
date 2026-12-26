@@ -1526,4 +1526,141 @@ test('handleWhatsAppCron enforces cron secret, validates job, and runs feedback/
   }
 });
 
+test('webhook deduplicates repeated inbound msg.id, prevents duplicate push/forward, and still ACKs 200 on forward failure', async () => {
+  const prevPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+
+  try {
+    const logsById = new Map();
+    const logs = [];
+    let pushCalls = 0;
+    let forwardCalls = 0;
+    let throwForward = false;
+
+    const db = {
+      collection(name) {
+        if (name === 'whatsapp_logs') {
+          return {
+            async add(entry) {
+              const id = `auto-${logs.length + 1}`;
+              logsById.set(id, entry);
+              logs.push({ id, ...entry });
+              return { id };
+            },
+            doc(id) {
+              return {
+                async create(entry) {
+                  if (logsById.has(id)) {
+                    const err = new Error(`Document already exists: ${id}`);
+                    err.code = 6;
+                    throw err;
+                  }
+                  logsById.set(id, entry);
+                  logs.push({ id, ...entry });
+                }
+              };
+            }
+          };
+        }
+        if (name === 'staff_push_subscriptions') {
+          return {
+            where() { return this; },
+            limit() { return this; },
+            async get() {
+              return {
+                docs: [{ data: () => ({ fcmToken: 'tok-1' }), ref: { async delete() {} } }]
+              };
+            }
+          };
+        }
+        if (name === 'clinic_config') {
+          return {
+            doc() {
+              return {
+                async get() {
+                  return {
+                    exists: true,
+                    data: () => ({ whatsappForwardToPhone: '916900712477' })
+                  };
+                }
+              };
+            }
+          };
+        }
+        throw new Error(`Unexpected collection: ${name}`);
+      }
+    };
+
+    const messaging = {
+      async send() {
+        pushCalls += 1;
+        return 'fcm-1';
+      }
+    };
+
+    const fetchImpl = async () => {
+      forwardCalls += 1;
+      if (throwForward) throw new Error('Meta network blip');
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { messages: [{ id: 'wamid.fwd.1' }] }; }
+      };
+    };
+
+    const payloadFor = (msgId) => ({
+      method: 'POST',
+      body: {
+        object: 'whatsapp_business_account',
+        entry: [{
+          changes: [{
+            value: {
+              messages: [{
+                id: msgId,
+                from: '919876543210',
+                type: 'text',
+                text: { body: 'Hi' },
+                timestamp: '1798311799'
+              }]
+            }
+          }]
+        }]
+      }
+    });
+
+    // Deliver the exact same wamid 5 times (sequentially + concurrently)
+    const results = await Promise.all([
+      (async () => { const r = createMockRes(); await handleWebhook(payloadFor('wamid.dup.1'), r, { db, messaging, fetchImpl }); return r; })(),
+      (async () => { const r = createMockRes(); await handleWebhook(payloadFor('wamid.dup.1'), r, { db, messaging, fetchImpl }); return r; })(),
+      (async () => { const r = createMockRes(); await handleWebhook(payloadFor('wamid.dup.1'), r, { db, messaging, fetchImpl }); return r; })()
+    ]);
+    for (const r of results) assert.equal(r.statusCode, 200);
+
+    const r4 = createMockRes();
+    await handleWebhook(payloadFor('wamid.dup.1'), r4, { db, messaging, fetchImpl });
+    assert.equal(r4.statusCode, 200);
+
+    const inboundAfterDup = logs.filter((l) => l.type === 'webhook_inbound');
+    assert.equal(inboundAfterDup.length, 1);
+    assert.equal(pushCalls, 1);
+    assert.equal(forwardCalls, 1);
+
+    // Distinct wamid with identical text "Hi" IS logged, and throwing forward still ACKs 200
+    throwForward = true;
+    const r5 = createMockRes();
+    await handleWebhook(payloadFor('wamid.new.2'), r5, { db, messaging, fetchImpl });
+    assert.equal(r5.statusCode, 200);
+    assert.equal(logs.filter((l) => l.type === 'webhook_inbound').length, 2);
+    assert.equal(pushCalls, 2);
+    assert.equal(forwardCalls, 2);
+  } finally {
+    if (prevPhoneId === undefined) delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+    else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhoneId;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+  }
+});
+
 
