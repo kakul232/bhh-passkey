@@ -1,7 +1,8 @@
-﻿import { createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServer.js';
 import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
 import {
+  buildWhatsAppLogExpiry,
   formatMetaStatusError,
   getClinicSettings,
   normalizeWhatsAppPhone,
@@ -26,9 +27,11 @@ async function claimInboundLog(db, entry) {
     const docRef = logsCol.doc(toInboundLogDocId(messageId));
     if (typeof docRef?.create === 'function') {
       try {
+        const nowMs = Date.now();
         await docRef.create({
           ...entry,
-          createdAt: new Date().toISOString()
+          createdAt: new Date(nowMs).toISOString(),
+          expiresAt: buildWhatsAppLogExpiry(nowMs)
         });
         return { duplicate: false };
       } catch (err) {

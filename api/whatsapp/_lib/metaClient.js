@@ -1,4 +1,5 @@
 import { randomInt } from 'node:crypto';
+import { Timestamp } from 'firebase-admin/firestore';
 
 const DEFAULT_GRAPH_VERSION = 'v21.0';
 const DEFAULT_DOCTOR_NAME = 'Dr Deep Jyoti Barman, BHMS, MD';
@@ -7,6 +8,11 @@ const MONTH_NAMES_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug
 const DAY_NAMES_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export const TEMPLATE_CACHE_COLLECTION = 'whatsapp_template_cache';
 export const TEMPLATE_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
+export const WHATSAPP_LOG_RETENTION_DAYS = 15;
+
+export function buildWhatsAppLogExpiry(nowMs = Date.now()) {
+  return Timestamp.fromMillis(nowMs + WHATSAPP_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+}
 
 const templateMemoryCache = new Map();
 const inFlightTemplateFetches = new Map();
@@ -1094,9 +1100,11 @@ export function formatMetaStatusError(errors) {
  */
 export async function writeWhatsAppLog(db, entry) {
   try {
+    const nowMs = Date.now();
     await db.collection('whatsapp_logs').add({
       ...entry,
-      createdAt: new Date().toISOString()
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: buildWhatsAppLogExpiry(nowMs)
     });
   } catch (err) {
     console.warn('Failed writing whatsapp_logs entry:', err?.message || err);

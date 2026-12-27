@@ -90,6 +90,9 @@ function createMockDb(initial = {}) {
                 filters.push({ field: f2, op: o2, value: v2 });
                 return queryObj;
               },
+              orderBy() {
+                return queryObj;
+              },
               limit() {
                 return queryObj;
               },
