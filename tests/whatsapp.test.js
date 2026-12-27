@@ -8,7 +8,10 @@ import {
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
   TEMPLATE_CACHE_COLLECTION,
-  TEMPLATE_CACHE_TTL_MS
+  TEMPLATE_CACHE_TTL_MS,
+  toOutboundLogDocId,
+  upsertWhatsAppStatusLog,
+  writeWhatsAppLog
 } from '../api/whatsapp/_lib/metaClient.js';
 import {
   buildFollowupBucketMeta,
@@ -1837,6 +1840,153 @@ test('followupRemindersHandler skips duplicate runs on the same IST day unless f
   await handleProcessFollowupReminders({ method: 'POST', body: { force: true } }, r4, { db: baseDb, now });
   assert.equal(r4.statusCode, 200);
   assert.equal(appointmentScans, 3);
+});
+
+function createDocStoreMockDb(initialDocs = {}) {
+  const docs = new Map(Object.entries(initialDocs));
+  const makeRef = (id) => ({
+    id,
+    async get() {
+      const data = docs.get(id);
+      return { exists: Boolean(data), id, data: () => data, ref: makeRef(id) };
+    },
+    async set(patch, opts) {
+      const prev = opts?.merge ? (docs.get(id) || {}) : {};
+      docs.set(id, { ...prev, ...patch });
+    }
+  });
+  return {
+    docs,
+    collection(name) {
+      if (name !== 'whatsapp_logs') throw new Error(`unexpected collection ${name}`);
+      return {
+        doc: makeRef,
+        async add(entry) {
+          const id = `rand_${docs.size + 1}`;
+          docs.set(id, entry);
+          return makeRef(id);
+        },
+        where(field, op, value) {
+          return {
+            limit() {
+              return {
+                async get() {
+                  const matched = [];
+                  for (const [id, data] of docs.entries()) {
+                    if (op === '==' && data[field] === value) {
+                      matched.push({ id, data: () => data, ref: makeRef(id) });
+                    }
+                  }
+                  return { docs: matched };
+                }
+              };
+            }
+          };
+        }
+      };
+    }
+  };
+}
+
+test('writeWhatsAppLog and upsertWhatsAppStatusLog merge lifecycle events into one doc keeping bookingId', async () => {
+  const wamid = 'wamid.HBgMOTE5Mzk0MTU0MDkwFQIAERgSMTI0NDRDRjlCRUY4NDlGRDdGAA==';
+  const db = createDocStoreMockDb();
+
+  // Case 1: Normal flow (sent -> delivered -> read) merges into single deterministic doc
+  await writeWhatsAppLog(db, {
+    type: 'booking_confirmation',
+    bookingId: 'BHH-1226-07088',
+    to: '919394154090',
+    templateName: 'bhh_confirmation_as',
+    languageCode: 'en',
+    status: 'sent',
+    messageId: wamid
+  });
+
+  await upsertWhatsAppStatusLog(db, {
+    type: 'webhook_status',
+    messageId: wamid,
+    recipientId: '919394154090',
+    status: 'delivered',
+    timestamp: '1798370000'
+  });
+
+  await upsertWhatsAppStatusLog(db, {
+    type: 'webhook_status',
+    messageId: wamid,
+    recipientId: '919394154090',
+    status: 'read',
+    timestamp: '1798370120'
+  });
+
+  // Out-of-order late `sent` webhook must not downgrade `read`
+  await upsertWhatsAppStatusLog(db, {
+    type: 'webhook_status',
+    messageId: wamid,
+    recipientId: '919394154090',
+    status: 'sent',
+    timestamp: '1798369990'
+  });
+
+  assert.equal(db.docs.size, 1);
+  const saved = db.docs.get(toOutboundLogDocId(wamid));
+  assert.equal(saved.type, 'booking_confirmation');
+  assert.equal(saved.bookingId, 'BHH-1226-07088');
+  assert.equal(saved.templateName, 'bhh_confirmation_as');
+  assert.equal(saved.status, 'read');
+  assert.equal(saved.sentAt, new Date(1798369990 * 1000).toISOString());
+  assert.equal(saved.deliveredAt, new Date(1798370000 * 1000).toISOString());
+  assert.equal(saved.readAt, new Date(1798370120 * 1000).toISOString());
+
+  // Case 2: Legacy random-ID doc is updated in-place instead of spawning an orphaned webhook_status doc
+  const legacyWamid = 'wamid.legacy_001';
+  const legacyDb = createDocStoreMockDb({
+    legacyDocId1: {
+      type: 'booking_confirmation',
+      bookingId: 'BHH-1226-07089',
+      templateName: 'bhh_confirmation_as',
+      status: 'sent',
+      messageId: legacyWamid,
+      createdAt: '2026-12-27T08:00:00.000Z'
+    }
+  });
+  await upsertWhatsAppStatusLog(legacyDb, {
+    type: 'webhook_status',
+    messageId: legacyWamid,
+    status: 'failed',
+    timestamp: '1798370200',
+    error: '131026: Message undeliverable'
+  });
+  assert.equal(legacyDb.docs.size, 1);
+  const legacyUpdated = legacyDb.docs.get('legacyDocId1');
+  assert.equal(legacyUpdated.bookingId, 'BHH-1226-07089');
+  assert.equal(legacyUpdated.status, 'failed');
+  assert.equal(legacyUpdated.failedAt, new Date(1798370200 * 1000).toISOString());
+  assert.equal(legacyUpdated.error, '131026: Message undeliverable');
+
+  // Case 3: Webhook beats send handler (race condition)
+  const raceWamid = 'wamid.race_001';
+  const raceDb = createDocStoreMockDb();
+  await upsertWhatsAppStatusLog(raceDb, {
+    type: 'webhook_status',
+    messageId: raceWamid,
+    status: 'delivered',
+    timestamp: '1798370300'
+  });
+  await writeWhatsAppLog(raceDb, {
+    type: 'feedback_request',
+    bookingId: 'BHH-1226-07090',
+    templateName: 'bhh_feedback_as',
+    status: 'sent',
+    messageId: raceWamid
+  });
+  assert.equal(raceDb.docs.size, 1);
+  const raceSaved = raceDb.docs.get(toOutboundLogDocId(raceWamid));
+  assert.equal(raceSaved.type, 'feedback_request');
+  assert.equal(raceSaved.bookingId, 'BHH-1226-07090');
+  assert.equal(raceSaved.status, 'delivered');
+  assert.equal(raceSaved.deliveredAt, new Date(1798370300 * 1000).toISOString());
+  assert.ok(raceSaved.sentAt);
 });
 
 

@@ -7,6 +7,7 @@ import {
   getClinicSettings,
   normalizeWhatsAppPhone,
   sendTemplateMessage,
+  upsertWhatsAppStatusLog,
   writeWhatsAppLog
 } from './metaClient.js';
 
@@ -126,7 +127,7 @@ export async function handleWebhook(req, res, deps = {}) {
         for (const st of statuses) {
           const errors = Array.isArray(st.errors) ? st.errors : null;
           const errorText = formatMetaStatusError(errors);
-          await writeWhatsAppLog(db, {
+          await upsertWhatsAppStatusLog(db, {
             type: 'webhook_status',
             messageId: st.id || null,
             recipientId: st.recipient_id || null,

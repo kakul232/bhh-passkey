@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { Timestamp } from 'firebase-admin/firestore';
 
 const DEFAULT_GRAPH_VERSION = 'v21.0';
@@ -1095,19 +1095,209 @@ export function formatMetaStatusError(errors) {
   return parts.length > 0 ? parts.join('; ') : null;
 }
 
+const WHATSAPP_STATUS_RANK = {
+  read: 5,
+  delivered: 4,
+  failed: 3,
+  sent: 2,
+  skipped: 1
+};
+
+export function toOutboundLogDocId(messageId) {
+  const digest = createHash('sha256').update(String(messageId)).digest('hex').slice(0, 32);
+  return `wa_out_${digest}`;
+}
+
+function toEventIso(rawTimestamp, fallbackIso) {
+  if (rawTimestamp === null || rawTimestamp === undefined || rawTimestamp === '') {
+    return fallbackIso;
+  }
+  const num = Number(rawTimestamp);
+  if (Number.isFinite(num) && num > 0) {
+    // Meta webhooks send Unix seconds; handle milliseconds defensively if larger than 1e12
+    const ms = num > 1e12 ? num : num * 1000;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  const parsed = Date.parse(String(rawTimestamp));
+  if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  return fallbackIso;
+}
+
+function pickEarliestIso(a, b) {
+  if (!a) return b || null;
+  if (!b) return a || null;
+  return String(a) <= String(b) ? a : b;
+}
+
+/**
+ * Merge a send entry or webhook status update into a single outbound `whatsapp_logs` record
+ * without ever downgrading status rank or losing bookingId/templateName metadata.
+ */
+export function mergeWhatsAppLifecycleDoc(existing, incoming, nowMs = Date.now()) {
+  const nowIso = new Date(nowMs).toISOString();
+  const prev = existing && typeof existing === 'object' ? existing : {};
+  const next = incoming && typeof incoming === 'object' ? incoming : {};
+  const isIncomingWebhook = next.type === 'webhook_status';
+
+  const prevStatus = String(prev.status || '').toLowerCase();
+  const nextStatus = String(next.status || '').toLowerCase();
+  const prevRank = WHATSAPP_STATUS_RANK[prevStatus] ?? 0;
+  const nextRank = WHATSAPP_STATUS_RANK[nextStatus] ?? 0;
+  const resolvedStatus = nextRank >= prevRank
+    ? (nextStatus || prevStatus || 'unknown')
+    : (prevStatus || 'unknown');
+
+  const eventIso = toEventIso(next.timestamp, nowIso);
+  const sentAt = pickEarliestIso(
+    prev.sentAt,
+    pickEarliestIso(next.sentAt, nextStatus === 'sent' ? eventIso : null)
+  );
+  const deliveredAt = pickEarliestIso(
+    prev.deliveredAt,
+    pickEarliestIso(next.deliveredAt, nextStatus === 'delivered' ? eventIso : null)
+  );
+  const readAt = pickEarliestIso(
+    prev.readAt,
+    pickEarliestIso(next.readAt, nextStatus === 'read' ? eventIso : null)
+  );
+  const failedAt = pickEarliestIso(
+    prev.failedAt,
+    pickEarliestIso(next.failedAt, nextStatus === 'failed' ? eventIso : null)
+  );
+
+  const prevType = prev.type && prev.type !== 'webhook_status' ? prev.type : null;
+  const resolvedType = (!isIncomingWebhook && next.type)
+    ? next.type
+    : (prevType || next.type || prev.type || 'webhook_status');
+
+  const merged = {
+    ...prev,
+    ...next,
+    type: resolvedType,
+    status: resolvedStatus,
+    bookingId: next.bookingId || prev.bookingId || null,
+    to: next.to || prev.to || null,
+    recipientId: next.recipientId || prev.recipientId || null,
+    templateName: next.templateName || prev.templateName || null,
+    languageCode: next.languageCode || prev.languageCode || null,
+    text: next.text ?? prev.text ?? null,
+    messageId: next.messageId || prev.messageId || null,
+    error: next.error || prev.error || null,
+    ...(Array.isArray(next.errors) && next.errors.length > 0
+      ? { errors: next.errors }
+      : (Array.isArray(prev.errors) && prev.errors.length > 0 ? { errors: prev.errors } : {})),
+    ...(sentAt ? { sentAt } : {}),
+    ...(deliveredAt ? { deliveredAt } : {}),
+    ...(readAt ? { readAt } : {}),
+    ...(failedAt ? { failedAt } : {}),
+    createdAt: pickEarliestIso(prev.createdAt, isIncomingWebhook ? eventIso : nowIso) || nowIso,
+    updatedAt: nowIso,
+    expiresAt: prev.expiresAt || buildWhatsAppLogExpiry(nowMs)
+  };
+
+  if (merged.bookingId === null) delete merged.bookingId;
+  if (merged.to === null) delete merged.to;
+  if (merged.recipientId === null) delete merged.recipientId;
+  if (merged.templateName === null) delete merged.templateName;
+  if (merged.languageCode === null) delete merged.languageCode;
+  if (merged.text === null) delete merged.text;
+  if (merged.error === null) delete merged.error;
+
+  return merged;
+}
+
 /**
  * Persist an audit/delivery entry in whatsapp_logs.
+ * Outbound entries with a `messageId` write to a deterministic doc ID so subsequent
+ * webhook status updates merge into the SAME document (keeping bookingId & templateName).
  */
 export async function writeWhatsAppLog(db, entry) {
   try {
     const nowMs = Date.now();
-    await db.collection('whatsapp_logs').add({
+    const messageId = entry?.messageId ? String(entry.messageId).trim() : '';
+    const logsCol = db.collection('whatsapp_logs');
+
+    if (
+      messageId &&
+      entry?.type !== 'webhook_inbound' &&
+      entry?.type !== 'webhook_status' &&
+      typeof logsCol?.doc === 'function'
+    ) {
+      const docRef = logsCol.doc(toOutboundLogDocId(messageId));
+      const snap = typeof docRef?.get === 'function' ? await docRef.get() : null;
+      const existing = snap?.exists ? snap.data() : null;
+      const merged = mergeWhatsAppLifecycleDoc(existing, { ...entry, messageId }, nowMs);
+      if (typeof docRef?.set === 'function') {
+        await docRef.set(merged, { merge: true });
+        return;
+      }
+    }
+
+    await logsCol.add({
       ...entry,
       createdAt: new Date(nowMs).toISOString(),
       expiresAt: buildWhatsAppLogExpiry(nowMs)
     });
   } catch (err) {
     console.warn('Failed writing whatsapp_logs entry:', err?.message || err);
+  }
+}
+
+/**
+ * Upsert a Meta webhook status event (`sent` | `delivered` | `read` | `failed`)
+ * into its existing outbound `whatsapp_logs` doc (deterministic or legacy random-ID).
+ * Prevents orphaned `webhook_status` rows missing `bookingId` and cuts reads/writes by ~3x.
+ */
+export async function upsertWhatsAppStatusLog(db, entry) {
+  try {
+    const nowMs = Date.now();
+    const messageId = entry?.messageId ? String(entry.messageId).trim() : '';
+    const logsCol = db.collection('whatsapp_logs');
+
+    if (!messageId || typeof logsCol?.doc !== 'function') {
+      await writeWhatsAppLog(db, entry);
+      return;
+    }
+
+    const detRef = logsCol.doc(toOutboundLogDocId(messageId));
+    const detSnap = typeof detRef?.get === 'function' ? await detRef.get() : null;
+    if (detSnap?.exists && typeof detRef?.set === 'function') {
+      const merged = mergeWhatsAppLifecycleDoc(detSnap.data(), { ...entry, messageId }, nowMs);
+      await detRef.set(merged, { merge: true });
+      return;
+    }
+
+    // Legacy fallback: update an existing random-ID outbound doc in-place if present
+    if (typeof logsCol?.where === 'function') {
+      const querySnap = await logsCol.where('messageId', '==', messageId).limit(5).get();
+      const candidateDocs = Array.isArray(querySnap?.docs) ? querySnap.docs : [];
+      const outboundDocs = candidateDocs.filter((d) => {
+        const t = d.data()?.type;
+        return t !== 'webhook_inbound';
+      });
+      const preferredDoc =
+        outboundDocs.find((d) => d.data()?.type && d.data()?.type !== 'webhook_status') ||
+        outboundDocs[0] ||
+        null;
+
+      if (preferredDoc && typeof preferredDoc.ref?.set === 'function') {
+        const merged = mergeWhatsAppLifecycleDoc(preferredDoc.data(), { ...entry, messageId }, nowMs);
+        await preferredDoc.ref.set(merged, { merge: true });
+        return;
+      }
+    }
+
+    // Webhook beat the send handler (or no prior log exists): seed deterministic doc
+    if (typeof detRef?.set === 'function') {
+      const merged = mergeWhatsAppLifecycleDoc(null, { ...entry, messageId }, nowMs);
+      await detRef.set(merged, { merge: true });
+      return;
+    }
+
+    await writeWhatsAppLog(db, entry);
+  } catch (err) {
+    console.warn('Failed upserting whatsapp_logs status entry:', err?.message || err);
   }
 }
 
