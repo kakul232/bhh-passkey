@@ -12,6 +12,7 @@ import {
 } from '../api/whatsapp/_lib/metaClient.js';
 import {
   buildFollowupBucketMeta,
+  handleProcessFollowupReminders,
   normalizeFollowupReminderDays
 } from '../api/whatsapp/_lib/followupRemindersHandler.js';
 import { handleBookingConfirmation } from '../api/whatsapp/_lib/bookingConfirmationHandler.js';
@@ -1662,5 +1663,131 @@ test('webhook deduplicates repeated inbound msg.id, prevents duplicate push/forw
     else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
   }
 });
+
+test('process-feedback-queue ignores completed appointments older than lookback window', async () => {
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'feedback', template: 'feedback_survey_1', lang: 'en_US' }
+  ]);
+  process.env.WHATSAPP_CRON_SECRET = 'cron-secret-123';
+
+  const nowMs = Date.parse('2026-12-27T12:00:00.000Z');
+  const db = createMockDb({
+    clinic_config: {
+      settings: { whatsappAutoFeedbackEnabled: true }
+    },
+    appointments: {
+      'BHH-2026-STALE': {
+        id: 'BHH-2026-STALE',
+        patientName: 'Old Visit',
+        patientPhone: '9876543210',
+        status: 'Completed',
+        completedAt: '2026-12-20T12:00:00.000Z',
+        whatsappOptIn: true
+      },
+      'BHH-2026-RECENT': {
+        id: 'BHH-2026-RECENT',
+        patientName: 'Recent Visit',
+        patientPhone: '9876543211',
+        status: 'Completed',
+        completedAt: '2026-12-27T08:00:00.000Z',
+        whatsappOptIn: true
+      }
+    }
+  });
+
+  const res = createMockRes();
+  await handleProcessFeedbackQueue(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer cron-secret-123' }
+    },
+    res,
+    {
+      db,
+      nowMs,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return { messages: [{ id: 'wamid.recent.1' }] };
+        }
+      })
+    }
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.lookbackHours, 72);
+  assert.equal(res.body.processed, 1);
+  assert.equal(res.body.sent, 1);
+  assert.equal(db.store.appointments['BHH-2026-STALE'].whatsappFeedbackSentAt, undefined);
+  assert.ok(db.store.appointments['BHH-2026-RECENT'].whatsappFeedbackSentAt);
+});
+
+test('followupRemindersHandler skips duplicate runs on the same IST day unless forced or dryRun', async () => {
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'followup', template: 'follow_up_as', lang: 'en' }
+  ]);
+
+  let appointmentScans = 0;
+  const baseDb = createMockDb({
+    clinic_config: {
+      settings: { whatsappAutoFollowupEnabled: true, whatsappFollowupReminderDays: [0] }
+    },
+    appointments: {}
+  });
+  const origCollection = baseDb.collection.bind(baseDb);
+  baseDb.collection = (name) => {
+    if (name === 'appointments') {
+      const col = origCollection(name);
+      return {
+        ...col,
+        where(...args) {
+          const q = col.where(...args);
+          const origGet = q.get.bind(q);
+          q.get = async () => {
+            appointmentScans += 1;
+            return origGet();
+          };
+          return q;
+        }
+      };
+    }
+    return origCollection(name);
+  };
+
+  const now = new Date('2026-12-27T05:00:00.000Z'); // 10:30 AM IST
+
+  // 1st run scans appointments and records lastRunDateIst
+  const r1 = createMockRes();
+  await handleProcessFollowupReminders({ method: 'POST', body: {} }, r1, { db: baseDb, now });
+  assert.equal(r1.statusCode, 200);
+  assert.equal(appointmentScans, 1);
+  assert.equal(baseDb.store.clinic_private.whatsapp_followup_state.lastRunDateIst, '2026-12-27');
+
+  // 2nd run same IST day skips immediately without scanning appointments
+  const r2 = createMockRes();
+  await handleProcessFollowupReminders({ method: 'POST', body: {} }, r2, { db: baseDb, now });
+  assert.equal(r2.statusCode, 200);
+  assert.equal(r2.body.skipped, true);
+  assert.equal(r2.body.reason, 'already_ran_today');
+  assert.equal(appointmentScans, 1);
+
+  // dryRun bypasses daily guard
+  const r3 = createMockRes();
+  await handleProcessFollowupReminders({ method: 'POST', body: { dryRun: true } }, r3, { db: baseDb, now });
+  assert.equal(r3.statusCode, 200);
+  assert.equal(appointmentScans, 2);
+
+  // force=true bypasses daily guard
+  const r4 = createMockRes();
+  await handleProcessFollowupReminders({ method: 'POST', body: { force: true } }, r4, { db: baseDb, now });
+  assert.equal(r4.statusCode, 200);
+  assert.equal(appointmentScans, 3);
+});
+
 
 

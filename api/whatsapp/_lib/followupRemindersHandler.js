@@ -170,6 +170,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
     const now = deps.now || new Date();
     const todayIst = getTodayIstIso(now);
     const dryRun = Boolean(req.body?.dryRun || req.query?.dryRun === 'true');
+    const force = Boolean(req.body?.force || req.query?.force === 'true');
 
     const clinicSettings = await getClinicSettings(db);
     if (clinicSettings.whatsappAutoFollowupEnabled === false) {
@@ -186,6 +187,33 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         reason: 'no_reminder_days_configured',
         configuredDays: []
       });
+    }
+
+    // Daily idempotency guard: avoids re-scanning 6+ months of appointments if cron
+    // hits `job=followup` or `job=both` more than once in the same IST day.
+    let followupStateRef = null;
+    if (!dryRun && !force) {
+      try {
+        const privateCol = db.collection('clinic_private');
+        if (typeof privateCol?.doc === 'function') {
+          followupStateRef = privateCol.doc('whatsapp_followup_state');
+          const stateSnap = await followupStateRef.get();
+          if (stateSnap?.exists && stateSnap.data()?.lastRunDateIst === todayIst) {
+            return res.status(200).json({
+              ok: true,
+              job: 'followup',
+              todayIst,
+              skipped: true,
+              reason: 'already_ran_today',
+              matched: 0,
+              sent: 0,
+              failed: 0
+            });
+          }
+        }
+      } catch {
+        followupStateRef = null;
+      }
     }
 
     // Cap daily cron reads to configured max overdue window + 180d (covers up to 6-month Rx follow-ups)
@@ -359,6 +387,24 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
           failed += 1;
         }
       }));
+    }
+
+    if (!dryRun && failed === 0 && followupStateRef && typeof followupStateRef.set === 'function') {
+      try {
+        await followupStateRef.set(
+          {
+            lastRunDateIst: todayIst,
+            lastRunAt: new Date(now instanceof Date ? now.getTime() : Date.now()).toISOString(),
+            matched,
+            sent,
+            skipped,
+            failed
+          },
+          { merge: true }
+        );
+      } catch {
+        // Non-fatal: never fail the cron response after messages were sent.
+      }
     }
 
     return res.status(200).json({

@@ -1,4 +1,4 @@
-﻿import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import {
   getAdminDb,
   handleCors,
@@ -20,6 +20,15 @@ import {
   writeWhatsAppLog
 } from './metaClient.js';
 import { handleProcessFollowupReminders } from './followupRemindersHandler.js';
+
+const DEFAULT_FEEDBACK_LOOKBACK_HOURS = 72;
+
+function resolveFeedbackLookbackHours(req) {
+  const raw = req?.body?.lookbackHours ?? req?.query?.lookbackHours ?? process.env.FEEDBACK_QUEUE_LOOKBACK_HOURS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_FEEDBACK_LOOKBACK_HOURS;
+  return Math.min(720, Math.max(1, Math.round(parsed)));
+}
 
 function isAuthorizedCron(req) {
   const secret = (process.env.WHATSAPP_CRON_SECRET || process.env.CRON_SECRET || '').trim();
@@ -201,10 +210,15 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
     }
 
     const cutoffIso = new Date(nowMs).toISOString();
+    const lookbackHours = resolveFeedbackLookbackHours(req);
+    const lookbackCutoffIso = new Date(nowMs - lookbackHours * 60 * 60 * 1000).toISOString();
 
+    // Uses the existing (status ASC, completedAt ASC) composite index with a lower bound
+    // so the cron never re-reads the 50 oldest completed appointments on every tick.
     const snapshot = await db
       .collection('appointments')
       .where('status', '==', 'Completed')
+      .where('completedAt', '>=', lookbackCutoffIso)
       .where('completedAt', '<=', cutoffIso)
       .limit(50)
       .get();
@@ -293,6 +307,8 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
     return res.status(200).json({
       ok: true,
       cutoffIso,
+      lookbackCutoffIso,
+      lookbackHours,
       processed: snapshot.docs.length,
       sent,
       skipped,
