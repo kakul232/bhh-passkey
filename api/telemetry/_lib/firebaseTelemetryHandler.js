@@ -9,7 +9,10 @@ import {
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_VERSION_PAGES = 5;
 const VERSION_PAGE_SIZE = 100;
+const MAX_METRIC_PAGES = 5;
+const HOUR_SECONDS = 3600;
 const DAY_SECONDS = 86400;
+const QUOTA_TIME_ZONE = 'America/Los_Angeles';
 const DEFAULT_PROJECT_ID = 'barman-homoeo-hall';
 
 const SPARK_LIMITS = {
@@ -75,24 +78,103 @@ function getNumericPointValue(point) {
   return 0;
 }
 
-function toIstDateKey(isoTime) {
+export function toQuotaDateKey(isoTime) {
   if (!isoTime) return '';
   const d = new Date(isoTime);
   if (Number.isNaN(d.getTime())) return '';
-  // Format YYYY-MM-DD in Asia/Kolkata so daily quota aligns with Indian clinic day
+  // Format YYYY-MM-DD in America/Los_Angeles to match Firebase daily quota reset (midnight PT)
   return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
+    timeZone: QUOTA_TIME_ZONE,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
   }).format(d);
 }
 
-function buildUtcDateRange(days) {
-  const now = new Date();
-  const endTime = now.toISOString();
-  const start = new Date(now.getTime() - days * DAY_SECONDS * 1000);
-  return { startTime: start.toISOString(), endTime };
+function getTimeZoneOffsetMs(date, timeZone) {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = Object.fromEntries(dtf.formatToParts(date).map((p) => [p.type, p.value]));
+  const asUtc = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour),
+    Number(parts.minute),
+    Number(parts.second)
+  );
+  return asUtc - date.getTime();
+}
+
+export function getQuotaDayStartUtc(dateKey) {
+  const [year, month, day] = String(dateKey).split('-').map(Number);
+  const approxNoonUtc = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  const offsetAtNoon = getTimeZoneOffsetMs(approxNoonUtc, QUOTA_TIME_ZONE);
+  const midnightGuess = new Date(Date.UTC(year, month - 1, day, 0, 0, 0) - offsetAtNoon);
+  // Second pass ensures exact midnight PT on DST transition dates
+  const offsetAtMidnight = getTimeZoneOffsetMs(midnightGuess, QUOTA_TIME_ZONE);
+  return new Date(Date.UTC(year, month - 1, day, 0, 0, 0) - offsetAtMidnight);
+}
+
+function shiftDateKey(dateKey, deltaDays) {
+  const [year, month, day] = String(dateKey).split('-').map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isValidQuotaDateKey(dateKey) {
+  if (!DATE_KEY_RE.test(String(dateKey || ''))) return false;
+  const [year, month, day] = String(dateKey).split('-').map(Number);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+export function buildSingleQuotaDayRange(dateKey, now = new Date()) {
+  if (!isValidQuotaDateKey(dateKey)) {
+    const err = new Error('Invalid date format. Use YYYY-MM-DD.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const todayKey = toQuotaDateKey(now.toISOString());
+  if (dateKey > todayKey) {
+    const err = new Error('Cannot load telemetry for a future date.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const startUtc = getQuotaDayStartUtc(dateKey);
+  const nextDayUtc = getQuotaDayStartUtc(shiftDateKey(dateKey, 1));
+  const endUtc = nextDayUtc.getTime() < now.getTime() ? nextDayUtc : now;
+  return {
+    startTime: startUtc.toISOString(),
+    endTime: endUtc.toISOString(),
+    startKey: dateKey,
+    todayKey: dateKey
+  };
+}
+
+export function buildQuotaDateRange(days, now = new Date()) {
+  const safeDays = Math.max(1, Math.floor(Number(days) || 1));
+  const todayKey = toQuotaDateKey(now.toISOString());
+  const startKey = shiftDateKey(todayKey, -(safeDays - 1));
+  const startTime = getQuotaDayStartUtc(startKey).toISOString();
+  return { startTime, endTime: now.toISOString(), startKey, todayKey };
 }
 
 async function fetchMonitoringMetric({
@@ -101,29 +183,46 @@ async function fetchMonitoringMetric({
   metricType,
   startTime,
   endTime,
-  aligner = 'ALIGN_SUM'
+  aligner = 'ALIGN_SUM',
+  alignmentPeriod = DAY_SECONDS
 }) {
-  const qs = new URLSearchParams({
-    filter: `metric.type="${metricType}"`,
-    'interval.startTime': startTime,
-    'interval.endTime': endTime,
-    'aggregation.alignmentPeriod': `${DAY_SECONDS}s`,
-    'aggregation.perSeriesAligner': aligner,
-    pageSize: '1000'
-  });
-  const url = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(projectId)}/timeSeries?${qs.toString()}`;
-  const data = await fetchGcpJson(url, accessToken);
-  return Array.isArray(data?.timeSeries) ? data.timeSeries : [];
+  const allSeries = [];
+  let pageToken = '';
+
+  for (let page = 0; page < MAX_METRIC_PAGES; page++) {
+    const qs = new URLSearchParams({
+      filter: `metric.type="${metricType}"`,
+      'interval.startTime': startTime,
+      'interval.endTime': endTime,
+      'aggregation.alignmentPeriod': `${alignmentPeriod}s`,
+      'aggregation.perSeriesAligner': aligner,
+      pageSize: '1000'
+    });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const url = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(projectId)}/timeSeries?${qs.toString()}`;
+    const data = await fetchGcpJson(url, accessToken);
+    if (Array.isArray(data?.timeSeries)) {
+      allSeries.push(...data.timeSeries);
+    }
+    if (data?.nextPageToken) {
+      pageToken = data.nextPageToken;
+    } else {
+      break;
+    }
+  }
+
+  return allSeries;
 }
 
-function sumTimeSeriesByDay(seriesList) {
+export function sumTimeSeriesByDay(seriesList) {
   const byDay = new Map();
   let total = 0;
 
   for (const series of seriesList) {
     for (const point of series?.points || []) {
       const value = getNumericPointValue(point);
-      const dayKey = toIstDateKey(point?.interval?.endTime || point?.interval?.startTime);
+      // Use startTime so the 23:00-00:00 PT hourly bucket stays on its own quota day
+      const dayKey = toQuotaDateKey(point?.interval?.startTime || point?.interval?.endTime);
       if (!dayKey) continue;
       byDay.set(dayKey, (byDay.get(dayKey) || 0) + value);
       total += value;
@@ -143,7 +242,7 @@ function latestGaugeByDay(seriesList) {
       const value = getNumericPointValue(point);
       const tsStr = point?.interval?.endTime || point?.interval?.startTime;
       const tsMs = tsStr ? Date.parse(tsStr) : 0;
-      const dayKey = toIstDateKey(tsStr);
+      const dayKey = toQuotaDateKey(tsStr);
       if (!dayKey) continue;
       const prev = byDay.get(dayKey);
       if (prev === undefined || value > prev) {
@@ -171,7 +270,7 @@ function sumHostingStorageBySiteDay(seriesList) {
 
     for (const point of series?.points || []) {
       const value = getNumericPointValue(point);
-      const dayKey = toIstDateKey(point?.interval?.endTime || point?.interval?.startTime);
+      const dayKey = toQuotaDateKey(point?.interval?.endTime || point?.interval?.startTime);
       if (!dayKey) continue;
       const prev = dayMap.get(dayKey);
       if (prev === undefined || value > prev) {
@@ -195,20 +294,48 @@ function sumHostingStorageBySiteDay(seriesList) {
   return { byDay, bySiteLatest };
 }
 
-function buildSortedDays(daysCount, ...maps) {
+export function buildSortedDays(daysCount, now = new Date(), ...maps) {
   const daySet = new Set();
   for (const m of maps) {
     if (m instanceof Map) {
       for (const k of m.keys()) daySet.add(k);
     }
   }
-  const now = new Date();
+  const todayKey = toQuotaDateKey(now.toISOString());
   for (let i = daysCount - 1; i >= 0; i--) {
-    const d = new Date(now.getTime() - i * DAY_SECONDS * 1000);
-    const key = toIstDateKey(d.toISOString());
-    if (key) daySet.add(key);
+    daySet.add(shiftDateKey(todayKey, -i));
   }
   return Array.from(daySet).sort().slice(-daysCount);
+}
+
+export function summarizeHostingVersions(versions = []) {
+  let totalBytes = 0;
+  let finalizedCount = 0;
+  let latestDeployAt = null;
+  const statusCounts = {};
+
+  for (const v of versions) {
+    const status = String(v?.status || 'UNKNOWN');
+    statusCounts[status] = (statusCounts[status] || 0) + 1;
+    if (status === 'FINALIZED') {
+      finalizedCount += 1;
+      totalBytes += Number(v?.versionBytes || 0);
+    } else if (status === 'CREATED') {
+      totalBytes += Number(v?.versionBytes || 0);
+    }
+    const created = v?.createTime || v?.finalizeTime || null;
+    if (created && (!latestDeployAt || Date.parse(created) > Date.parse(latestDeployAt))) {
+      latestDeployAt = created;
+    }
+  }
+
+  return {
+    totalBytes,
+    finalizedCount,
+    retainedVersions: finalizedCount,
+    latestDeployAt,
+    statusCounts
+  };
 }
 
 async function fetchHostingSiteDetails(site, accessToken) {
@@ -235,23 +362,13 @@ async function fetchHostingSiteDetails(site, accessToken) {
     }
   }
 
-  let totalBytes = 0;
-  let finalizedCount = 0;
-  let latestDeployAt = null;
-  const statusCounts = {};
-
-  for (const v of versions) {
-    const status = String(v?.status || 'UNKNOWN');
-    statusCounts[status] = (statusCounts[status] || 0) + 1;
-    if (status === 'FINALIZED') finalizedCount += 1;
-    if (status !== 'DELETED' && status !== 'ABANDONED') {
-      totalBytes += Number(v?.versionBytes || 0);
-    }
-    const created = v?.createTime || v?.finalizeTime || null;
-    if (created && (!latestDeployAt || Date.parse(created) > Date.parse(latestDeployAt))) {
-      latestDeployAt = created;
-    }
-  }
+  const {
+    totalBytes,
+    finalizedCount,
+    retainedVersions,
+    latestDeployAt,
+    statusCounts
+  } = summarizeHostingVersions(versions);
 
   const recentVersions = versions
     .slice()
@@ -278,10 +395,6 @@ async function fetchHostingSiteDetails(site, accessToken) {
   } catch {
     channels = [];
   }
-
-  const retainedVersions = versions.filter(
-    (v) => v?.status !== 'DELETED' && v?.status !== 'ABANDONED'
-  ).length;
 
   return {
     siteId,
@@ -337,9 +450,12 @@ function formatApiWarning(section, err) {
   return `${section}: ${raw}`;
 }
 
-async function collectTelemetryPayload(projectId, days) {
+async function collectTelemetryPayload(projectId, days, targetDate = '') {
   const accessToken = await getGcpAccessToken();
-  const { startTime, endTime } = buildUtcDateRange(days);
+  const now = new Date();
+  const { startTime, endTime } = targetDate
+    ? buildSingleQuotaDayRange(targetDate, now)
+    : buildQuotaDateRange(days, now);
   const warnings = [];
 
   const [
@@ -358,7 +474,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firestore.googleapis.com/document/read_count',
       startTime,
       endTime,
-      aligner: 'ALIGN_SUM'
+      aligner: 'ALIGN_SUM',
+      alignmentPeriod: HOUR_SECONDS
     }),
     fetchMonitoringMetric({
       projectId,
@@ -366,7 +483,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firestore.googleapis.com/document/write_count',
       startTime,
       endTime,
-      aligner: 'ALIGN_SUM'
+      aligner: 'ALIGN_SUM',
+      alignmentPeriod: HOUR_SECONDS
     }),
     fetchMonitoringMetric({
       projectId,
@@ -374,7 +492,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firestore.googleapis.com/document/delete_count',
       startTime,
       endTime,
-      aligner: 'ALIGN_SUM'
+      aligner: 'ALIGN_SUM',
+      alignmentPeriod: HOUR_SECONDS
     }),
     fetchMonitoringMetric({
       projectId,
@@ -382,7 +501,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firestore.googleapis.com/storage/data_and_index_storage_bytes',
       startTime,
       endTime,
-      aligner: 'ALIGN_MAX'
+      aligner: 'ALIGN_MAX',
+      alignmentPeriod: DAY_SECONDS
     }),
     fetchMonitoringMetric({
       projectId,
@@ -390,7 +510,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firebasehosting.googleapis.com/network/sent_bytes_count',
       startTime,
       endTime,
-      aligner: 'ALIGN_SUM'
+      aligner: 'ALIGN_SUM',
+      alignmentPeriod: HOUR_SECONDS
     }),
     fetchMonitoringMetric({
       projectId,
@@ -398,7 +519,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firebasehosting.googleapis.com/storage/total_bytes',
       startTime,
       endTime,
-      aligner: 'ALIGN_MAX'
+      aligner: 'ALIGN_MAX',
+      alignmentPeriod: DAY_SECONDS
     }),
     fetchMonitoringMetric({
       projectId,
@@ -406,7 +528,8 @@ async function collectTelemetryPayload(projectId, days) {
       metricType: 'firebasehosting.googleapis.com/storage/limit',
       startTime,
       endTime,
-      aligner: 'ALIGN_MAX'
+      aligner: 'ALIGN_MAX',
+      alignmentPeriod: DAY_SECONDS
     }),
     fetchAllHostingSites(projectId, accessToken)
   ]);
@@ -431,14 +554,17 @@ async function collectTelemetryPayload(projectId, days) {
   const hostingLimitAgg = latestGaugeByDay(hostingLimitRes.status === 'fulfilled' ? hostingLimitRes.value : []);
 
   const sites = hostingSitesRes.status === 'fulfilled' ? hostingSitesRes.value : [];
-  const sortedDays = buildSortedDays(
-    days,
-    readsAgg.byDay,
-    writesAgg.byDay,
-    deletesAgg.byDay,
-    hostingSentAgg.byDay,
-    hostingStorageAgg.byDay
-  );
+  const sortedDays = targetDate
+    ? [targetDate]
+    : buildSortedDays(
+        days,
+        now,
+        readsAgg.byDay,
+        writesAgg.byDay,
+        deletesAgg.byDay,
+        hostingSentAgg.byDay,
+        hostingStorageAgg.byDay
+      );
 
   const firestoreDaily = sortedDays.map((date) => ({
     date,
@@ -479,8 +605,10 @@ async function collectTelemetryPayload(projectId, days) {
   return {
     ok: true,
     projectId,
-    days,
-    fetchedAt: new Date().toISOString(),
+    quotaTimeZone: QUOTA_TIME_ZONE,
+    days: targetDate ? 1 : days,
+    selectedDate: targetDate || null,
+    fetchedAt: now.toISOString(),
     cached: false,
     setupRequired: allFailed,
     sparkLimits: {
@@ -523,6 +651,7 @@ async function collectTelemetryPayload(projectId, days) {
 /**
  * Doctor-authenticated Firebase & GCP telemetry endpoint.
  * GET /api/telemetry/firebase?days=1|7|30&force=1
+ * GET /api/telemetry/firebase?date=YYYY-MM-DD&force=1
  */
 export async function handleFirebaseTelemetry(req, res) {
   if (handleCors(req, res)) return;
@@ -538,11 +667,17 @@ export async function handleFirebaseTelemetry(req, res) {
       throw err;
     }
 
+    const rawDate = String(req.query?.date || '').trim();
+    if (rawDate && !isValidQuotaDateKey(rawDate)) {
+      const err = new Error('Invalid date format. Use YYYY-MM-DD.');
+      err.statusCode = 400;
+      throw err;
+    }
     const rawDays = Number(req.query?.days || 7);
-    const days = rawDays === 1 ? 1 : rawDays === 30 ? 30 : 7;
+    const days = rawDate ? 1 : (rawDays === 1 ? 1 : rawDays === 30 ? 30 : 7);
     const force = req.query?.force === '1' || req.query?.force === 'true';
     const projectId = resolveProjectId();
-    const cacheKey = `${projectId}:${days}`;
+    const cacheKey = rawDate ? `${projectId}:date:${rawDate}` : `${projectId}:${days}`;
 
     const cached = responseCache.get(cacheKey);
     if (!force && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
@@ -554,7 +689,7 @@ export async function handleFirebaseTelemetry(req, res) {
       return res.status(200).json({ ...pending, cached: true });
     }
 
-    const work = collectTelemetryPayload(projectId, days);
+    const work = collectTelemetryPayload(projectId, days, rawDate);
     inFlightRequests.set(cacheKey, work);
     try {
       const payload = await work;
