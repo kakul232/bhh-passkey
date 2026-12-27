@@ -42,6 +42,39 @@ function isAuthorizedCron(req) {
   return timingSafeEqual(Buffer.from(provided), Buffer.from(secret));
 }
 
+function getRawQueryParam(req, name) {
+  const raw = req?.query?.[name];
+  if (Array.isArray(raw)) {
+    const match = raw.find((v) => v !== 'process-feedback-queue');
+    if (match !== undefined) return String(match).trim();
+  } else if (raw !== undefined && raw !== null) {
+    const val = String(raw).trim();
+    if (!(name === 'action' && val === 'process-feedback-queue')) {
+      return val;
+    }
+  }
+  if (typeof req?.url === 'string' && req.url.includes('?')) {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      const fromUrl = parsed.searchParams.get(name);
+      if (fromUrl !== null) return fromUrl.trim();
+    } catch {
+      // Ignore malformed req.url
+    }
+  }
+  return '';
+}
+
+function isPricingAnalyticsRequest(req) {
+  if (req.method !== 'GET') return false;
+  // Vercel's /api/whatsapp/[action].js overwrites req.query.action with the route segment
+  // ('process-feedback-queue'), so also inspect ?view= and the raw req.url query string.
+  return (
+    getRawQueryParam(req, 'view') === 'pricing-analytics' ||
+    getRawQueryParam(req, 'action') === 'pricing-analytics'
+  );
+}
+
 /**
  * Scheduled worker to dispatch delayed (or missed immediate) post-visit feedback WhatsApp messages.
  */
@@ -52,7 +85,7 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
   }
 
   // Authenticated doctor pricing analytics (Meta pricing_analytics volume + INR cost)
-  if (req.method === 'GET' && req.query?.action === 'pricing-analytics') {
+  if (isPricingAnalyticsRequest(req)) {
     try {
       const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
       const decoded = await verifyFn(req);

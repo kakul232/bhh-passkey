@@ -1474,6 +1474,53 @@ test('process-feedback-queue pricing-analytics supports startAt with HALF_HOUR a
   }
 });
 
+test('process-feedback-queue pricing-analytics handles Vercel [action] query collision via req.url', async () => {
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevDr = process.env.DR_EMAIL_ID;
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = '2696464920859628';
+  process.env.DR_EMAIL_ID = "['dr.barmanhomeohall@gmail.com']";
+
+  try {
+    const fetchImpl = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { currency: 'INR', pricing_analytics: { data: [] } };
+      }
+    });
+
+    const res = createMockRes();
+    await handleProcessFeedbackQueue(
+      {
+        method: 'GET',
+        url: '/api/whatsapp/process-feedback-queue?action=pricing-analytics&days=30&startAt=2026-12-26T17%3A42%3A19.683Z',
+        headers: {},
+        // Simulates Vercel overwriting req.query.action with the dynamic route segment
+        query: { action: 'process-feedback-queue', days: '30', startAt: '2026-12-26T17:42:19.683Z' }
+      },
+      res,
+      {
+        verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }),
+        fetchImpl,
+        nowMs: Date.parse('2026-12-27T16:00:00.000Z')
+      }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.currency, 'INR');
+  } finally {
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
+    else process.env.DR_EMAIL_ID = prevDr;
+  }
+});
+
 test('handleWhatsAppCron enforces cron secret, validates job, and runs feedback/both', async () => {
   const prevSecret = process.env.WHATSAPP_CRON_SECRET;
   process.env.WHATSAPP_CRON_SECRET = 'test-cron-secret-123';
