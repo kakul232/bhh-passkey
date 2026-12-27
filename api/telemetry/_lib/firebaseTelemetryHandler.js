@@ -313,11 +313,26 @@ async function fetchAllHostingSites(projectId, accessToken) {
     .sort((a, b) => b.totalBytes - a.totalBytes);
 }
 
+function resolveServiceAccountEmail() {
+  try {
+    const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.client_email) return String(parsed.client_email).trim();
+    }
+  } catch {
+    // Ignore parse error here
+  }
+  return '';
+}
+
 function formatApiWarning(section, err) {
-  const raw = err?.message || 'Unavailable';
+  const raw = String(err?.message || 'Unavailable').trim();
   const status = err?.statusCode;
   if (status === 403) {
-    return `${section}: Permission denied (check IAM role on service account and API enabled).`;
+    const saEmail = resolveServiceAccountEmail();
+    const who = saEmail ? ` [SA: ${saEmail}]` : '';
+    return `${section} (403): ${raw}${who}`;
   }
   return `${section}: ${raw}`;
 }
