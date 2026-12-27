@@ -1,8 +1,7 @@
 import crypto, { timingSafeEqual } from 'node:crypto';
 import zlib from 'node:zlib';
 import { GeoPoint, Timestamp } from 'firebase-admin/firestore';
-import { getAdminDb, getBackupAdminDb, handleCors, isBackupDbConfigured } from '../../_lib/passkeyServer.js';
-import { FAILOVER_SYNC_COLLECTIONS } from '../../failover/_lib/failoverHandler.js';
+import { getAdminDb, handleCors } from '../../_lib/passkeyServer.js';
 
 const ENCRYPTION_MAGIC = Buffer.from('BHBAK1', 'utf8'); // 6 bytes (compatible with homeo/scripts/restore-firestore.js)
 const SALT_LENGTH = 16;
@@ -444,38 +443,6 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
         status: 'SUCCESS'
       });
 
-      // Best-effort warm mirror of essential failover collections to barman-homoeo-hall-live-2
-      let mirroredDocs = 0;
-      const shouldMirror = Boolean(deps.backupDb) || isBackupDbConfigured();
-      if (shouldMirror) {
-        try {
-          const backupDb = deps.backupDb || getBackupAdminDb();
-          for (const colId of FAILOVER_SYNC_COLLECTIONS) {
-            const colDocs = collectionsData[colId];
-            if (!colDocs) continue;
-            const entries = Object.entries(colDocs);
-            for (let i = 0; i < entries.length; i += 400) {
-              const chunk = entries.slice(i, i + 400);
-              const batch = backupDb.batch();
-              for (const [docId, docWrap] of chunk) {
-                if (docWrap?.data && typeof docWrap.data === 'object') {
-                  batch.set(
-                    backupDb.collection(colId).doc(docId),
-                    { ...docWrap.data, _failoverPendingSync: false },
-                    { merge: true }
-                  );
-                  mirroredDocs += 1;
-                }
-              }
-              await batch.commit();
-            }
-          }
-          console.log(`[backup] mirrored=${mirroredDocs} docs to backup DB`);
-        } catch (mirrorErr) {
-          console.warn('[backup] backup DB mirror skipped:', mirrorErr?.message || mirrorErr);
-        }
-      }
-
       console.log(`[backup] upload=${uploadMs}ms audit=${Date.now() - tAudit}ms total=${Date.now() - t0}ms`);
 
       return res.status(200).json({
@@ -484,7 +451,6 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
         backupPath: `${targetDir}/${backupFileName}`,
         manifestPath: `${targetDir}/${manifestFileName}`,
         auditId,
-        mirroredDocs,
         manifest,
         timingsMs: { exportMs, packMs, uploadMs, totalMs: Date.now() - t0 }
       });

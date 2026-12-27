@@ -1,11 +1,4 @@
-import {
-  getAdminDb,
-  getBackupAdminDb,
-  handleCors,
-  isBackupDbConfigured,
-  isQuotaExhaustedError,
-  sendError
-} from '../../_lib/passkeyServer.js';
+import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
   buildBookingConfirmationComponents,
   getClinicSettings,
@@ -42,49 +35,15 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       return res.status(400).json({ error: 'Valid bookingId is required.' });
     }
 
-    const requestedSource = req.body?.source === 'backup' ? 'backup' : 'primary';
-    const hasBackup = Boolean(deps.backupDb) || isBackupDbConfigured();
-    let activeSource = requestedSource;
-    let db = deps.db || (requestedSource === 'backup' && hasBackup ? getBackupAdminDb() : getAdminDb());
+    const db = deps.db || getAdminDb();
     const fetchImpl = deps.fetchImpl || fetch;
 
-    let clinicSettings;
-    let aptRef;
-    let aptSnap;
-    try {
-      clinicSettings = await getClinicSettings(db);
-      if (clinicSettings.whatsappAutoBookingEnabled === false) {
-        return res.status(200).json({ ok: true, skipped: true, reason: 'auto_booking_disabled' });
-      }
-      aptRef = db.collection('appointments').doc(bookingId);
-      aptSnap = await aptRef.get();
-    } catch (readErr) {
-      if (activeSource === 'primary' && isQuotaExhaustedError(readErr) && hasBackup && !deps.db) {
-        activeSource = 'backup';
-        db = deps.backupDb || getBackupAdminDb();
-        clinicSettings = await getClinicSettings(db);
-        if (clinicSettings.whatsappAutoBookingEnabled === false) {
-          return res.status(200).json({ ok: true, skipped: true, reason: 'auto_booking_disabled' });
-        }
-        aptRef = db.collection('appointments').doc(bookingId);
-        aptSnap = await aptRef.get();
-      } else {
-        throw readErr;
-      }
+    const clinicSettings = await getClinicSettings(db);
+    if (clinicSettings.whatsappAutoBookingEnabled === false) {
+      return res.status(200).json({ ok: true, skipped: true, reason: 'auto_booking_disabled' });
     }
-
-    if (!aptSnap.exists && activeSource === 'primary' && hasBackup && !deps.db) {
-      // Appointment may have just been saved to backup DB during failover
-      const backupDb = deps.backupDb || getBackupAdminDb();
-      const backupAptRef = backupDb.collection('appointments').doc(bookingId);
-      const backupAptSnap = await backupAptRef.get().catch(() => null);
-      if (backupAptSnap?.exists) {
-        activeSource = 'backup';
-        db = backupDb;
-        aptRef = backupAptRef;
-        aptSnap = backupAptSnap;
-      }
-    }
+    const aptRef = db.collection('appointments').doc(bookingId);
+    const aptSnap = await aptRef.get();
 
     if (!aptSnap.exists) {
       return res.status(404).json({ error: 'Appointment not found.' });
@@ -139,8 +98,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
           }),
           status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
           messageId: result.messageId || null,
-          error: result.error || result.reason || null,
-          ...(activeSource === 'backup' ? { source: 'backup' } : {})
+          error: result.error || result.reason || null
         });
       } catch (logErr) {
         console.warn('[whatsapp] booking confirmation log write skipped:', logErr?.message || logErr);
@@ -166,10 +124,7 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
     const sentAt = new Date().toISOString();
     await aptRef.update({
       whatsappBookingSentAt: sentAt,
-      whatsappBookingMessageId: primarySuccess.messageId || null,
-      ...(activeSource === 'backup'
-        ? { _failoverPendingSync: true, _failoverUpdatedAt: sentAt }
-        : {})
+      whatsappBookingMessageId: primarySuccess.messageId || null
     }).catch((err) => {
       console.warn('[whatsapp] booking sent stamp skipped:', err?.message || err);
     });
@@ -177,7 +132,6 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
     return res.status(200).json({
       ok: true,
       bookingId,
-      source: activeSource,
       messageId: primarySuccess.messageId || null,
       sentAt
     });

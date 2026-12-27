@@ -14,8 +14,6 @@ const DEFAULT_ORIGINS = [
 
 const DEFAULT_DOCTOR_EMAILS = ['dr.barmanhomeohall@gmail.com', 'kakul232@gmail.com'];
 
-const BACKUP_APP_NAME = 'backup';
-
 /**
  * Initialize Firebase Admin SDK singleton using FIREBASE_SERVICE_ACCOUNT_JSON.
  */
@@ -46,67 +44,6 @@ export function getAdminDb() {
 
 export function getAdminMessaging() {
   return getMessaging(getFirebaseAdmin());
-}
-
-/**
- * Check whether the backup Firebase project service account is configured.
- * Never throws or exposes credential contents.
- */
-export function isBackupDbConfigured() {
-  const rawJson = String(process.env.FIREBASE_BACKUP_SERVICE_ACCOUNT_JSON || '').trim();
-  if (!rawJson) return false;
-  try {
-    const parsed = JSON.parse(rawJson);
-    return Boolean(parsed?.project_id && parsed?.private_key && parsed?.client_email);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Initialize named Firebase Admin SDK singleton for backup project (barman-homoeo-hall-live-2).
- */
-export function getBackupFirebaseAdmin() {
-  const existing = getApps().find((a) => a.name === BACKUP_APP_NAME);
-  if (existing) {
-    return existing;
-  }
-
-  const rawJson = String(process.env.FIREBASE_BACKUP_SERVICE_ACCOUNT_JSON || '').trim();
-  if (!rawJson) {
-    const err = new Error('Backup database is not configured yet.');
-    err.statusCode = 503;
-    throw err;
-  }
-
-  const serviceAccount = JSON.parse(rawJson);
-  return initializeApp(
-    {
-      credential: cert(serviceAccount)
-    },
-    BACKUP_APP_NAME
-  );
-}
-
-export function getBackupAdminDb() {
-  return getFirestore(getBackupFirebaseAdmin());
-}
-
-/**
- * Detect Firestore quota-exhausted errors across Admin SDK (gRPC 8), REST (429), and client strings.
- */
-export function isQuotaExhaustedError(err) {
-  if (!err) return false;
-  const code = err?.code;
-  const status = err?.status || err?.statusCode;
-  const msg = String(err?.message || err || '');
-  return (
-    code === 8 ||
-    code === 'resource-exhausted' ||
-    code === 'RESOURCE_EXHAUSTED' ||
-    status === 429 ||
-    /resource.?exhausted|quota exceeded|too many requests|\b429\b/i.test(msg)
-  );
 }
 
 /**
@@ -270,28 +207,16 @@ export async function isAuthorizedForPortal(email, portal = 'doctor') {
   if (isAuthorizedDoctorEmail(clean)) return true;
   if (portal === 'doctor') return false;
 
-  async function readStaffEmails(db) {
-    const [aclSnap, settingsSnap] = await Promise.all([
-      db.collection('clinic_private').doc('staff_acl').get(),
-      db.collection('clinic_config').doc('settings').get()
-    ]);
-    const aclEmails = aclSnap.exists ? (aclSnap.data()?.authorizedStaffEmails || []) : [];
-    const settingsEmails = settingsSnap.exists
-      ? (settingsSnap.data()?.clinicSettings?.authorizedStaffEmails || [])
-      : [];
-    return [...aclEmails, ...settingsEmails];
-  }
-
-  let emails;
-  try {
-    emails = await readStaffEmails(getAdminDb());
-  } catch (err) {
-    if (isQuotaExhaustedError(err) && isBackupDbConfigured()) {
-      emails = await readStaffEmails(getBackupAdminDb());
-    } else {
-      throw err;
-    }
-  }
+  const db = getAdminDb();
+  const [aclSnap, settingsSnap] = await Promise.all([
+    db.collection('clinic_private').doc('staff_acl').get(),
+    db.collection('clinic_config').doc('settings').get()
+  ]);
+  const aclEmails = aclSnap.exists ? (aclSnap.data()?.authorizedStaffEmails || []) : [];
+  const settingsEmails = settingsSnap.exists
+    ? (settingsSnap.data()?.clinicSettings?.authorizedStaffEmails || [])
+    : [];
+  const emails = [...aclEmails, ...settingsEmails];
 
   return emails.some(
     (entry) => String(entry).trim().toLowerCase() === clean
