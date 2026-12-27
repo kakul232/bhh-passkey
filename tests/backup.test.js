@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import {
+  exportCollection,
   handleDatabaseBackup,
   serializeFirestoreValue
 } from '../api/backup/_lib/backupHandler.js';
@@ -194,4 +195,42 @@ test('serializeFirestoreValue preserves Date and nested structures', () => {
     d: { __firestoreType: 'Date', iso: '2026-12-26T00:00:00.000Z' },
     a: [1, 'x']
   });
+});
+
+test('exportCollection windows ephemeral audit_logs and whatsapp_logs to last 48h unless includeAllLogs is true', async () => {
+  const calls = [];
+  const makeCol = (id) => {
+    const ref = {
+      id,
+      where(field, op, value) {
+        calls.push({ id, step: 'where', field, op, value });
+        return ref;
+      },
+      orderBy(field, dir) {
+        calls.push({ id, step: 'orderBy', field, dir });
+        return ref;
+      },
+      limit(n) {
+        calls.push({ id, step: 'limit', n });
+        return ref;
+      },
+      async get() {
+        calls.push({ id, step: 'get' });
+        return { docs: [] };
+      }
+    };
+    return ref;
+  };
+
+  const now = new Date('2026-12-28T00:00:00.000Z');
+  await exportCollection(makeCol('audit_logs'), { now });
+  await exportCollection(makeCol('whatsapp_logs'), { now });
+  assert.ok(calls.some((c) => c.id === 'audit_logs' && c.step === 'where' && c.field === 'timestamp' && c.value === '2026-12-26T00:00:00.000Z'));
+  assert.ok(calls.some((c) => c.id === 'whatsapp_logs' && c.step === 'where' && c.field === 'createdAt' && c.value === '2026-12-26T00:00:00.000Z'));
+  assert.ok(calls.some((c) => c.id === 'audit_logs' && c.step === 'limit' && c.n === 500));
+
+  calls.length = 0;
+  await exportCollection(makeCol('audit_logs'), { includeAllLogs: true, now });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].step, 'get');
 });

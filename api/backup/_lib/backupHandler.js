@@ -12,6 +12,16 @@ const SUBCOLLECTION_ALLOWLIST = {
   appointments: ['lab_reports']
 };
 
+// High-churn ephemeral log collections use a 48h rolling backup window by default
+// so nightly backups don't re-read thousands of old log docs every night.
+const EPHEMERAL_LOG_COLLECTIONS = {
+  audit_logs: 'timestamp',
+  whatsapp_logs: 'createdAt'
+};
+const EPHEMERAL_LOG_BACKUP_DAYS = 2;
+const EPHEMERAL_LOG_BACKUP_LIMIT = 500;
+const AUDIT_RETENTION_DAYS = 15;
+
 export function isAuthorizedBackupCron(req) {
   const candidates = [
     process.env.BACKUP_CRON_SECRET,
@@ -154,8 +164,16 @@ function shouldCheckSubcollections(collectionId, docData, deepScan) {
   return { mode: 'known', names: knownSubs };
 }
 
-export async function exportCollection(collectionRef, { deepScan = false } = {}) {
-  const snapshot = await collectionRef.get();
+export async function exportCollection(collectionRef, { deepScan = false, includeAllLogs = false, now = new Date() } = {}) {
+  const timeField = !includeAllLogs ? EPHEMERAL_LOG_COLLECTIONS[collectionRef.id] : null;
+  let queryRef = collectionRef;
+  if (timeField && typeof collectionRef.where === 'function') {
+    const cutoffIso = new Date(now.getTime() - EPHEMERAL_LOG_BACKUP_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    queryRef = collectionRef.where(timeField, '>=', cutoffIso);
+    if (typeof queryRef.orderBy === 'function') queryRef = queryRef.orderBy(timeField, 'desc');
+    if (typeof queryRef.limit === 'function') queryRef = queryRef.limit(EPHEMERAL_LOG_BACKUP_LIMIT);
+  }
+  const snapshot = await queryRef.get();
   const documents = {};
   const subFetchTasks = [];
 
@@ -331,9 +349,13 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
     let totalDocuments = 0;
 
     // Export all root collections in parallel (avoids sequential cross-region RTT stacking)
+    const includeAllLogs =
+      req.query?.includeAllLogs === '1' ||
+      req.query?.includeAllLogs === 'true' ||
+      req.body?.includeAllLogs === true;
     const exportedEntries = await Promise.all(
       rootCollections.map(async (colRef) => {
-        const docs = await exportCollection(colRef, { deepScan });
+        const docs = await exportCollection(colRef, { deepScan, includeAllLogs, now });
         return [colRef.id, docs];
       })
     );
@@ -440,7 +462,8 @@ export async function handleDatabaseBackup(req, res, deps = {}) {
         collectionCounts,
         plainSha256,
         artifactSha256,
-        status: 'SUCCESS'
+        status: 'SUCCESS',
+        expiresAt: Timestamp.fromMillis(now.getTime() + AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000)
       });
 
       console.log(`[backup] upload=${uploadMs}ms audit=${Date.now() - tAudit}ms total=${Date.now() - t0}ms`);
