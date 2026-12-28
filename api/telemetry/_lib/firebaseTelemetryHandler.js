@@ -21,8 +21,29 @@ const SPARK_LIMITS = {
   deletesPerDay: 20000,
   firestoreStorageBytes: 1024 * 1024 * 1024, // 1 GiB
   hostingStorageBytes: 10 * 1024 * 1024 * 1024, // 10 GB
-  hostingBandwidthPerDayBytes: 360 * 1024 * 1024 // 360 MB/day
+  hostingBandwidthPerDayBytes: 360 * 1024 * 1024, // 360 MB/day
+  cloudStorageBytes: 5 * 1024 * 1024 * 1024, // 5 GB (US regions only)
+  cloudStorageEgressPerMonthBytes: 100 * 1024 * 1024 * 1024 // 100 GB/mo (US regions only)
 };
+
+const CLOUD_STORAGE_FREE_REGIONS = new Set(['us-central1', 'us-west1', 'us-east1']);
+
+export function isFreeTierStorageRegion(location = '') {
+  return CLOUD_STORAGE_FREE_REGIONS.has(String(location || '').trim().toLowerCase());
+}
+
+function resolveStorageBucketName(projectId) {
+  const configured = String(
+    process.env.FIREBASE_STORAGE_BUCKET || process.env.VITE_FIREBASE_STORAGE_BUCKET || ''
+  ).trim();
+  if (configured) return configured.replace(/^gs:\/\//, '').replace(/\/+$/, '');
+  return `${projectId}.firebasestorage.app`;
+}
+
+async function fetchStorageBucketMeta(bucketName, accessToken) {
+  const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucketName)}?fields=name,location,locationType,storageClass`;
+  return fetchGcpJson(url, accessToken);
+}
 
 const responseCache = new Map();
 const inFlightRequests = new Map();
@@ -458,6 +479,8 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
     : buildQuotaDateRange(days, now);
   const warnings = [];
 
+  const bucketName = resolveStorageBucketName(projectId);
+
   const [
     readsRes,
     writesRes,
@@ -466,7 +489,11 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
     hostingSentRes,
     hostingStorageRes,
     hostingLimitRes,
-    hostingSitesRes
+    hostingSitesRes,
+    csBucketRes,
+    csBytesRes,
+    csObjectsRes,
+    csEgressRes
   ] = await Promise.allSettled([
     fetchMonitoringMetric({
       projectId,
@@ -531,7 +558,35 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
       aligner: 'ALIGN_MAX',
       alignmentPeriod: DAY_SECONDS
     }),
-    fetchAllHostingSites(projectId, accessToken)
+    fetchAllHostingSites(projectId, accessToken),
+    fetchStorageBucketMeta(bucketName, accessToken),
+    fetchMonitoringMetric({
+      projectId,
+      accessToken,
+      metricType: 'storage.googleapis.com/storage/total_bytes',
+      startTime,
+      endTime,
+      aligner: 'ALIGN_MAX',
+      alignmentPeriod: DAY_SECONDS
+    }),
+    fetchMonitoringMetric({
+      projectId,
+      accessToken,
+      metricType: 'storage.googleapis.com/storage/object_count',
+      startTime,
+      endTime,
+      aligner: 'ALIGN_MAX',
+      alignmentPeriod: DAY_SECONDS
+    }),
+    fetchMonitoringMetric({
+      projectId,
+      accessToken,
+      metricType: 'storage.googleapis.com/network/sent_bytes_count',
+      startTime,
+      endTime,
+      aligner: 'ALIGN_SUM',
+      alignmentPeriod: HOUR_SECONDS
+    })
   ]);
 
   if (readsRes.status === 'rejected') warnings.push(formatApiWarning('Firestore reads', readsRes.reason));
@@ -541,6 +596,8 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
   if (hostingSentRes.status === 'rejected') warnings.push(formatApiWarning('Hosting bandwidth', hostingSentRes.reason));
   if (hostingStorageRes.status === 'rejected') warnings.push(formatApiWarning('Hosting storage trend', hostingStorageRes.reason));
   if (hostingSitesRes.status === 'rejected') warnings.push(formatApiWarning('Hosting sites', hostingSitesRes.reason));
+  if (csBytesRes.status === 'rejected') warnings.push(formatApiWarning('Cloud Storage bytes', csBytesRes.reason));
+  if (csBucketRes.status === 'rejected') warnings.push(formatApiWarning('Cloud Storage bucket metadata', csBucketRes.reason));
 
   const readsAgg = sumTimeSeriesByDay(readsRes.status === 'fulfilled' ? readsRes.value : []);
   const writesAgg = sumTimeSeriesByDay(writesRes.status === 'fulfilled' ? writesRes.value : []);
@@ -553,6 +610,13 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
   );
   const hostingLimitAgg = latestGaugeByDay(hostingLimitRes.status === 'fulfilled' ? hostingLimitRes.value : []);
 
+  const csBucketMeta = csBucketRes.status === 'fulfilled' ? csBucketRes.value : null;
+  const csBytesAgg = latestGaugeByDay(csBytesRes.status === 'fulfilled' ? csBytesRes.value : []);
+  const csObjectsAgg = latestGaugeByDay(csObjectsRes.status === 'fulfilled' ? csObjectsRes.value : []);
+  const csEgressAgg = sumTimeSeriesByDay(csEgressRes.status === 'fulfilled' ? csEgressRes.value : []);
+  const csLocation = String(csBucketMeta?.location || '').trim();
+  const csFreeTierEligible = csLocation ? isFreeTierStorageRegion(csLocation) : null;
+
   const sites = hostingSitesRes.status === 'fulfilled' ? hostingSitesRes.value : [];
   const sortedDays = targetDate
     ? [targetDate]
@@ -563,7 +627,8 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
         writesAgg.byDay,
         deletesAgg.byDay,
         hostingSentAgg.byDay,
-        hostingStorageAgg.byDay
+        hostingStorageAgg.byDay,
+        csBytesAgg.byDay
       );
 
   const firestoreDaily = sortedDays.map((date) => ({
@@ -580,6 +645,13 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
     storageBytes: Math.round(hostingStorageAgg.byDay.get(date) || 0)
   }));
 
+  const cloudStorageDaily = sortedDays.map((date) => ({
+    date,
+    storageBytes: Math.round(csBytesAgg.byDay.get(date) || 0),
+    objectCount: Math.round(csObjectsAgg.byDay.get(date) || 0),
+    egressBytes: Math.round(csEgressAgg.byDay.get(date) || 0)
+  }));
+
   const latestDay = sortedDays[sortedDays.length - 1] || '';
   const todayFirestore = firestoreDaily.find((d) => d.date === latestDay) || {
     reads: 0,
@@ -589,6 +661,9 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
   const todayHosting = hostingDaily.find((d) => d.date === latestDay) || {
     bandwidthBytes: 0,
     storageBytes: 0
+  };
+  const todayCloudStorage = cloudStorageDaily.find((d) => d.date === latestDay) || {
+    egressBytes: 0
   };
 
   const versionStorageTotalBytes = sites.reduce((sum, s) => sum + (s.totalBytes || 0), 0);
@@ -643,6 +718,18 @@ async function collectTelemetryPayload(projectId, days, targetDate = '') {
       totalBandwidthBytes: Math.round(hostingSentAgg.total),
       sites,
       daily: hostingDaily
+    },
+    cloudStorage: {
+      available: csBytesRes.status === 'fulfilled' || csBucketRes.status === 'fulfilled',
+      bucketName: csBucketMeta?.name || bucketName,
+      location: csLocation || null,
+      storageClass: csBucketMeta?.storageClass || null,
+      freeTierEligible: csFreeTierEligible,
+      storageBytes: Math.round(csBytesAgg.latestValue || 0),
+      objectCount: Math.round(csObjectsAgg.latestValue || 0),
+      todayEgressBytes: todayCloudStorage.egressBytes,
+      totalEgressBytes: Math.round(csEgressAgg.total || 0),
+      daily: cloudStorageDaily
     },
     warnings
   };

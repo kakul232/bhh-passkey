@@ -5,6 +5,7 @@ import {
   buildSingleQuotaDayRange,
   buildSortedDays,
   getQuotaDayStartUtc,
+  isFreeTierStorageRegion,
   isValidQuotaDateKey,
   summarizeHostingVersions,
   sumTimeSeriesByDay,
@@ -96,4 +97,13 @@ test('buildSingleQuotaDayRange returns exact PT day window and rejects invalid/f
 
   assert.throws(() => buildSingleQuotaDayRange('2026-12-29', now), /future date/i);
   assert.throws(() => buildSingleQuotaDayRange('bad-date', now), /invalid date/i);
+});
+
+test('isFreeTierStorageRegion identifies eligible US Cloud Storage regions only', () => {
+  assert.equal(isFreeTierStorageRegion('US-CENTRAL1'), true);
+  assert.equal(isFreeTierStorageRegion('us-east1'), true);
+  assert.equal(isFreeTierStorageRegion('us-west1'), true);
+  assert.equal(isFreeTierStorageRegion('ASIA-SOUTH1'), false);
+  assert.equal(isFreeTierStorageRegion('europe-west1'), false);
+  assert.equal(isFreeTierStorageRegion(''), false);
 });
