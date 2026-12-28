@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServer.js';
 import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
 import {
@@ -51,6 +51,54 @@ async function claimInboundLog(db, entry) {
   return { duplicate: false };
 }
 
+const SIGNATURE_HEADER_RE = /^sha256=([a-f0-9]{64})$/i;
+
+/**
+ * Constant-time verification of Meta webhook GET hub.verify_token.
+ */
+export function isValidVerifyToken(provided, expected) {
+  const cleanProvided = String(provided ?? '');
+  const cleanExpected = String(expected ?? '');
+  if (!cleanProvided || !cleanExpected) return false;
+  const a = Buffer.from(cleanProvided, 'utf8');
+  const b = Buffer.from(cleanExpected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Verify Meta Cloud API X-Hub-Signature-256 HMAC-SHA256 signature against exact raw body bytes.
+ * Fails closed: 503 when WHATSAPP_CRON_SECRET is missing, 401 when signature or rawBody is missing/invalid.
+ */
+export function verifyMetaWebhookSignature({ rawBody, signatureHeader, appSecret } = {}) {
+  const secret = String(appSecret ?? process.env.WHATSAPP_CRON_SECRET ?? '').trim();
+  if (!secret) {
+    return { ok: false, status: 503, error: 'Webhook app secret is not configured.' };
+  }
+
+  const match = String(signatureHeader || '').trim().match(SIGNATURE_HEADER_RE);
+  if (!match) {
+    return { ok: false, status: 401, error: 'Missing or invalid webhook signature.' };
+  }
+
+  let rawBuf = null;
+  if (Buffer.isBuffer(rawBody)) {
+    rawBuf = rawBody;
+  } else if (typeof rawBody === 'string') {
+    rawBuf = Buffer.from(rawBody, 'utf8');
+  }
+  if (!rawBuf) {
+    return { ok: false, status: 401, error: 'Missing raw webhook body for signature verification.' };
+  }
+
+  const expectedDigest = createHmac('sha256', secret).update(rawBuf).digest();
+  const providedDigest = Buffer.from(match[1], 'hex');
+  if (expectedDigest.length !== providedDigest.length || !timingSafeEqual(expectedDigest, providedDigest)) {
+    return { ok: false, status: 401, error: 'Invalid webhook signature.' };
+  }
+
+  return { ok: true };
+}
+
 /**
  * Meta Cloud API Webhook endpoint (WhatsApp + Facebook Page Messenger log-only):
  * - GET: Hub verification challenge
@@ -69,7 +117,7 @@ export async function handleWebhook(req, res, deps = {}) {
       ''
     ).trim();
 
-    if (mode === 'subscribe' && expectedToken && token === expectedToken) {
+    if (mode === 'subscribe' && isValidVerifyToken(token, expectedToken)) {
       return res.status(200).send(String(challenge || ''));
     }
     return res.status(403).json({ error: 'Webhook verification failed.' });
@@ -79,11 +127,29 @@ export async function handleWebhook(req, res, deps = {}) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const appSecret = String(deps.appSecret ?? process.env.WHATSAPP_CRON_SECRET ?? '').trim();
+  const sigHeader = req.headers?.['x-hub-signature-256'] || req.headers?.['X-Hub-Signature-256'] || '';
+  const rawBody = deps.rawBody ?? req.rawBody ?? null;
+  const sigCheck = verifyMetaWebhookSignature({ rawBody, signatureHeader: sigHeader, appSecret });
+  if (!sigCheck.ok) {
+    return res.status(sigCheck.status).json({ error: sigCheck.error });
+  }
+
+  let body = req.body;
+  if (body === undefined || body === null || Buffer.isBuffer(body) || typeof body === 'string') {
+    const rawStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || '');
+    try {
+      body = rawStr ? JSON.parse(rawStr) : {};
+    } catch {
+      return res.status(400).json({ error: 'Invalid JSON webhook payload.' });
+    }
+  }
+
   try {
     const db = deps.db || getAdminDb();
     const fetchImpl = deps.fetchImpl || fetch;
-    const objectType = String(req.body?.object || '').trim().toLowerCase();
-    const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+    const objectType = String(body?.object || '').trim().toLowerCase();
+    const entries = Array.isArray(body?.entry) ? body.entry : [];
 
     // Facebook Page Messenger (log-only, no auto-reply, DPDPA-safe minimal metadata)
     if (objectType === 'page') {

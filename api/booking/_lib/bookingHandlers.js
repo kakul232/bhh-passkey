@@ -21,12 +21,15 @@ const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const OTP_REGEX = /^\d{6}$/;
 
 function getSessionSecret() {
-  return (
-    process.env.PATIENT_SESSION_SECRET ||
-    process.env.PASSKEY_CHALLENGE_SECRET ||
-    process.env.WHATSAPP_CRON_SECRET ||
-    'bhh-patient-portal-local-dev-secret'
-  ).trim();
+  const appSecret = (process.env.WHATSAPP_CRON_SECRET || '').trim();
+  if (appSecret.length < 16) {
+    const err = new Error('WHATSAPP_CRON_SECRET must be configured and at least 16 characters.');
+    err.statusCode = 500;
+    throw err;
+  }
+  return createHmac('sha256', appSecret)
+    .update('bhh-patient-session-v1')
+    .digest('hex');
 }
 
 export function normalizePhone10(phone) {

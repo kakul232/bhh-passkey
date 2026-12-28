@@ -1,12 +1,26 @@
-import test from 'node:test';
+import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   handleBookingLookup,
   handleBookingCancel,
   handleBookingReschedule,
   handleBookingOtpSend,
-  handleBookingOtpVerify
+  handleBookingOtpVerify,
+  verifyPatientSession
 } from '../api/booking/_lib/bookingHandlers.js';
+
+const TEST_APP_SECRET = 'test-whatsapp-app-secret-0123456789abcdef';
+let savedAppSecret;
+
+beforeEach(() => {
+  savedAppSecret = process.env.WHATSAPP_CRON_SECRET;
+  process.env.WHATSAPP_CRON_SECRET = TEST_APP_SECRET;
+});
+
+afterEach(() => {
+  if (savedAppSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+  else process.env.WHATSAPP_CRON_SECRET = savedAppSecret;
+});
 
 function createMockRes() {
   return {
@@ -367,5 +381,43 @@ test('booking/otp-send & otp-verify authenticate via bhh_otp, enforce cooldown/l
     if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
     process.env.WHATSAPP_OTP_HAS_COPY_BUTTON = prevCopyBtn;
+  }
+});
+
+test('booking session and OTP handlers fail closed when WHATSAPP_CRON_SECRET is missing or too short', async () => {
+  const db = createMockDb({
+    appointments: {
+      'BHH-1226-20001': {
+        id: 'BHH-1226-20001',
+        patientName: 'Test User',
+        patientPhone: '9876543210',
+        date: '2026-12-25',
+        timeSlot: '10:00 AM',
+        status: 'Confirmed'
+      }
+    }
+  });
+
+  for (const badSecret of [undefined, '', 'short-secret']) {
+    if (badSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = badSecret;
+
+    const lookupRes = createMockRes();
+    await handleBookingLookup(
+      { method: 'POST', headers: {}, body: { bookingId: 'BHH-1226-20001', phoneOrEmail: '9876543210' } },
+      lookupRes,
+      { db }
+    );
+    assert.equal(lookupRes.statusCode, 500);
+
+    const otpRes = createMockRes();
+    await handleBookingOtpSend(
+      { method: 'POST', headers: {}, body: { phone: '9876543210' } },
+      otpRes,
+      { db, fetchImpl: async () => { throw new Error('Should not call Meta'); } }
+    );
+    assert.equal(otpRes.statusCode, 500);
+
+    assert.throws(() => verifyPatientSession('abc.def'));
   }
 });

@@ -195,7 +195,7 @@ export function isAuthorizedDoctorEmail(email) {
   const clean = (email || '').trim().toLowerCase();
   if (!clean) return false;
   const doctors = parseDoctorEmails();
-  return doctors.includes(clean) || clean.includes('@barmanhomeo');
+  return doctors.includes(clean);
 }
 
 /**
