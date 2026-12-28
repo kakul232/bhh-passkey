@@ -81,21 +81,33 @@ function matchesLangFamily(code, pref) {
 }
 
 /**
- * Resolve Meta template target(s) [{ templateName, languageCode }] from WHATSAPP_TEMPLATES.
+ * Resolve Meta template target(s) [{ templateName, languageCode }] from Clinic Settings overrides
+ * (`whatsappSelectedTemplates` + `whatsappSelectedTemplateLangs`) with WHATSAPP_TEMPLATES fallback.
  */
 export function resolveTemplateTargets(type, clinicSettings = {}, patientPreferredLang = '') {
   const targetType = String(type || '').trim().toLowerCase();
+
+  // Respect explicit doctor-selected template name + Meta language code from Clinic Settings
+  // (works even if the template is not listed in or differs from WHATSAPP_TEMPLATES env var).
+  const selectedTemplate = String(clinicSettings?.whatsappSelectedTemplates?.[targetType] || '').trim();
+  const selectedLang = String(clinicSettings?.whatsappSelectedTemplateLangs?.[targetType] || '').trim();
+  if (selectedTemplate && selectedTemplate !== 'auto' && selectedLang) {
+    return [{ templateName: selectedTemplate, languageCode: selectedLang }];
+  }
+
   const entries = parseWhatsAppTemplates().filter((e) => e.type === targetType);
 
   if (entries.length === 0) {
     throw new Error(`No WhatsApp template configured in WHATSAPP_TEMPLATES for type "${targetType}".`);
   }
 
-  // Respect explicit doctor-selected template override from Doctor Config (strictly 1 template)
-  const selectedTemplate = String(clinicSettings?.whatsappSelectedTemplates?.[targetType] || '').trim();
+  // Respect explicit doctor-selected template name override from Doctor Config (strictly 1 template)
   if (selectedTemplate && selectedTemplate !== 'auto') {
     const matchedOverride = entries.find((e) => e.templateName === selectedTemplate);
     if (matchedOverride) return [matchedOverride];
+    throw new Error(
+      `Selected WhatsApp template "${selectedTemplate}" for "${targetType}" requires a Meta language code in Clinic Settings (or must exist in WHATSAPP_TEMPLATES).`
+    );
   }
 
   const rawPref = String(patientPreferredLang || '').trim().toLowerCase();

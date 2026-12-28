@@ -7,6 +7,7 @@ import {
   formatClinicTime,
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
+  resolveTemplateTargets,
   TEMPLATE_CACHE_COLLECTION,
   TEMPLATE_CACHE_TTL_MS,
   toOutboundLogDocId,
@@ -1987,6 +1988,114 @@ test('writeWhatsAppLog and upsertWhatsAppStatusLog merge lifecycle events into o
   assert.equal(raceSaved.status, 'delivered');
   assert.equal(raceSaved.deliveredAt, new Date(1798370300 * 1000).toISOString());
   assert.ok(raceSaved.sentAt);
+});
+
+test('process-followup-reminders uses Assamese status label when clinicSettings.whatsappDefaultLang is as', async () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevPhone = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
+  process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+    { type: 'followup', template: 'bhh_appointment_reminder', lang: 'en' }
+  ]);
+
+  const fixedNow = new Date('2026-12-22T04:30:00.000Z');
+  const baseDb = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoFollowupEnabled: true,
+        whatsappDefaultLang: 'as',
+        whatsappFollowupReminderDays: [-1],
+        whatsappSelectedTemplates: { followup: 'bhh_appointment_reminder' }
+      }
+    },
+    appointments: {
+      'BHH-AS-1': {
+        id: 'BHH-AS-1',
+        patientName: 'KAKUL',
+        patientPhone: '9200000001',
+        date: '2026-12-14', // +7 = 2026-12-21 (-1 day overdue)
+        status: 'Completed',
+        prescription: { followUp: { val: 7, unit: 'days', enabled: true } }
+      }
+    }
+  });
+
+  const origCollection = baseDb.collection.bind(baseDb);
+  baseDb.collection = (name) => {
+    const col = origCollection(name);
+    if (name === 'appointments') {
+      col.get = async () => ({
+        docs: Object.entries(baseDb.store.appointments).map(([id, data]) => ({
+          id,
+          data: () => data,
+          ref: { async update() {} }
+        }))
+      });
+    }
+    return col;
+  };
+
+  let sentPayload = null;
+  const fetchImpl = async (url, opts) => {
+    if (String(url).endsWith('/messages')) {
+      sentPayload = JSON.parse(opts.body);
+      return { ok: true, status: 200, async json() { return { messages: [{ id: 'wamid.as.1' }] }; } };
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  };
+
+  try {
+    const res = createMockRes();
+    await handleProcessFollowupReminders(
+      { method: 'POST', body: { force: true } },
+      res,
+      { db: baseDb, fetchImpl, now: fixedNow }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.sent, 1);
+    assert.equal(sentPayload.template.name, 'bhh_appointment_reminder');
+    assert.equal(sentPayload.template.language.code, 'en');
+    assert.equal(sentPayload.template.components[0].type, 'header');
+    assert.equal(sentPayload.template.components[1].parameters[1].text, "১ দিন উকলি গ'ল");
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevPhone === undefined) delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+    else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhone;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+  }
+});
+
+test('resolveTemplateTargets uses clinicSettings template name and language directly even without WHATSAPP_TEMPLATES', () => {
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  delete process.env.WHATSAPP_TEMPLATES;
+
+  try {
+    const targets = resolveTemplateTargets('followup', {
+      whatsappSelectedTemplates: { followup: 'bhh_appointment_reminder' },
+      whatsappSelectedTemplateLangs: { followup: 'en_US' }
+    });
+    assert.deepEqual(targets, [
+      { templateName: 'bhh_appointment_reminder', languageCode: 'en_US' }
+    ]);
+
+    process.env.WHATSAPP_TEMPLATES = JSON.stringify([
+      { type: 'followup', template: 'wrong_env_name', lang: 'en' }
+    ]);
+    assert.throws(
+      () => resolveTemplateTargets('followup', {
+        whatsappSelectedTemplates: { followup: 'custom_without_lang' }
+      }),
+      /requires a Meta language code in Clinic Settings/
+    );
+  } finally {
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+  }
 });
 
 

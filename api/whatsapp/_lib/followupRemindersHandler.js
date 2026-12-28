@@ -24,9 +24,10 @@ export const FOLLOWUP_TRIGGER_BUCKETS = {
   '-7': { key: 'overdue_7d', label: "৭ দিন উকলি গ'ল", enLabel: 'Overdue 7 Days' }
 };
 
-function isAssameseTemplate(languageCode = '', templateName = '') {
+function isAssameseTemplate(languageCode = '', templateName = '', clinicDefaultLang = '') {
   return /^as\b|_as$/i.test(String(languageCode || '').trim())
-    || /_as$/i.test(String(templateName || '').trim());
+    || /_as$/i.test(String(templateName || '').trim())
+    || String(clinicDefaultLang || '').trim().toLowerCase() === 'as';
 }
 
 const ASSAMESE_DIGITS = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
@@ -331,7 +332,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         let anySuccess = false;
         let allSkipped = true;
         for (const { templateName, languageCode } of targets) {
-          const statusLabel = isAssameseTemplate(languageCode, templateName)
+          const statusLabel = isAssameseTemplate(languageCode, templateName, clinicSettings.whatsappDefaultLang)
             ? bucket.label
             : (bucket.enLabel || bucket.label);
           const components = buildFollowupReminderComponents(

@@ -2,6 +2,7 @@ import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import { getAdminDb, getAdminMessaging, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
   buildOtpComponents,
+  getClinicSettings,
   isValidBookingId,
   normalizeWhatsAppPhone,
   resolveTemplateTargets,
@@ -546,7 +547,13 @@ export async function handleBookingOtpSend(req, res, deps = {}) {
     const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
 
     const to = `91${phone10}`;
-    const [otpTarget] = resolveTemplateTargets('otp');
+    let clinicSettings = {};
+    try {
+      clinicSettings = await getClinicSettings(db);
+    } catch {
+      clinicSettings = {};
+    }
+    const [otpTarget] = resolveTemplateTargets('otp', clinicSettings);
     const { templateName, languageCode } = otpTarget;
     const components = buildOtpComponents(otp);
 
