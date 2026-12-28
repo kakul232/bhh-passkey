@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clearMetaTemplateCache,
+  detectAutoOptOutKeyword,
   formatClinicDate,
   formatClinicDateTime,
   formatClinicTime,
@@ -2096,6 +2097,135 @@ test('resolveTemplateTargets uses clinicSettings template name and language dire
     if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
   }
+});
+
+test('detectAutoOptOutKeyword matches exact STOP and UNSUBSCRIBE commands only', () => {
+  assert.equal(detectAutoOptOutKeyword('STOP'), true);
+  assert.equal(detectAutoOptOutKeyword('  stop. '), true);
+  assert.equal(detectAutoOptOutKeyword('UNSUBSCRIBE!'), true);
+  assert.equal(detectAutoOptOutKeyword('Please do not stop my medicine'), false);
+  assert.equal(detectAutoOptOutKeyword('Hello doctor'), false);
+});
+
+test('outbound WhatsApp handlers skip and log skipped_opted_out when phone is in clinic_private/whatsapp_opt_outs', async () => {
+  const db = createMockDb({
+    clinic_config: {
+      settings: {
+        whatsappAutoBookingEnabled: true,
+        whatsappAutoFeedbackEnabled: true,
+        whatsappAutoFollowupEnabled: true,
+        whatsappFollowupReminderDays: [-1]
+      }
+    },
+    appointments: {
+      'BHH-35382': {
+        id: 'BHH-35382',
+        patientName: 'Kabita Das',
+        patientPhone: '9876543210',
+        date: '2026-12-20',
+        timeSlot: '11:00 AM',
+        status: 'Completed',
+        prescription: { followUp: { enabled: true, val: 7, unit: 'days' } }
+      }
+    }
+  });
+  db.store.clinic_private = {
+    whatsapp_opt_outs: {
+      optOuts: {
+        9876543210: { reason: 'wrong_number', updatedAt: '2026-12-28T08:00:00.000Z' }
+      }
+    }
+  };
+
+  let fetchCalls = 0;
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    throw new Error('Meta API should not be called for opted-out phones');
+  };
+
+  // 1. Booking confirmation
+  const res1 = createMockRes();
+  await handleBookingConfirmation(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-35382' } },
+    res1,
+    { db, fetchImpl }
+  );
+  assert.equal(res1.statusCode, 200);
+  assert.equal(res1.body.skipped, true);
+  assert.equal(res1.body.reason, 'skipped_opted_out');
+
+  // 2. Feedback request
+  const res2 = createMockRes();
+  await handleFeedbackRequest(
+    { method: 'POST', headers: {}, body: { bookingId: 'BHH-35382' } },
+    res2,
+    { db, fetchImpl }
+  );
+  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.body.skipped, true);
+  assert.equal(res2.body.reason, 'skipped_opted_out');
+
+  // 3. Follow-up reminder cron
+  const res3 = createMockRes();
+  await handleProcessFollowupReminders(
+    { method: 'POST', headers: {}, body: { force: true } },
+    res3,
+    { db, fetchImpl, now: new Date('2026-12-28T04:30:00.000Z') }
+  );
+  assert.equal(res3.statusCode, 200);
+  assert.equal(res3.body.sent, 0);
+  assert.equal(res3.body.skipped, 1);
+
+  assert.equal(fetchCalls, 0);
+  assert.equal(db.store.whatsapp_logs.length, 3);
+  assert.ok(db.store.whatsapp_logs.every((l) => l.status === 'skipped_opted_out'));
+});
+
+test('webhookHandler auto-records STOP replies into clinic_private/whatsapp_opt_outs', async () => {
+  const db = createMockDb({
+    clinic_config: { settings: {} }
+  });
+  const res = createMockRes();
+  await handleWebhook(
+    {
+      method: 'POST',
+      headers: {},
+      body: {
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                value: {
+                  messages: [
+                    {
+                      id: 'wamid.stop123',
+                      from: '919988776655',
+                      type: 'text',
+                      text: { body: 'STOP' },
+                      timestamp: '1766900000'
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    res,
+    {
+      db,
+      fetchImpl: async () => ({ ok: true, json: async () => ({}) })
+    }
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.received, true);
+  const optOuts = db.store.clinic_private?.whatsapp_opt_outs?.optOuts;
+  assert.ok(optOuts?.['9988776655']);
+  assert.equal(optOuts['9988776655'].reason, 'opted_out');
+  assert.equal(optOuts['9988776655'].autoDetected, true);
 });
 
 

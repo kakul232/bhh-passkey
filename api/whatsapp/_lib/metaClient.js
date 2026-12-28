@@ -1326,3 +1326,82 @@ export async function getClinicSettings(db) {
     : {};
   return { ...data, ...nested };
 }
+
+export const WHATSAPP_OPT_OUT_COLLECTION = 'clinic_private';
+export const WHATSAPP_OPT_OUT_DOC_ID = 'whatsapp_opt_outs';
+
+const AUTO_OPT_OUT_KEYWORD_RE = /^\s*(stop|unsubscribe)\s*[.!]*\s*$/i;
+
+/**
+ * Returns true if an inbound message is an explicit STOP / UNSUBSCRIBE command.
+ */
+export function detectAutoOptOutKeyword(text) {
+  return AUTO_OPT_OUT_KEYWORD_RE.test(String(text || ''));
+}
+
+/**
+ * Read clinic_private/whatsapp_opt_outs safely (single Firestore read).
+ * Returns a plain map keyed by 10-digit phone number.
+ */
+export async function getWhatsAppOptOuts(db) {
+  try {
+    const col = db?.collection?.(WHATSAPP_OPT_OUT_COLLECTION);
+    if (!col || typeof col.doc !== 'function') return {};
+    const docRef = col.doc(WHATSAPP_OPT_OUT_DOC_ID);
+    if (!docRef || typeof docRef.get !== 'function') return {};
+    const snap = await docRef.get();
+    if (!snap?.exists) return {};
+    const data = snap.data() || {};
+    return (data.optOuts && typeof data.optOuts === 'object') ? data.optOuts : {};
+  } catch (err) {
+    console.warn('[whatsapp] opt-out list read skipped:', err?.message || err);
+    return {};
+  }
+}
+
+/**
+ * Returns true if the given phone number's last 10 digits exist in the optOuts map.
+ */
+export function isPhoneInOptOuts(optOuts, rawPhone) {
+  if (!optOuts || typeof optOuts !== 'object') return false;
+  const digits = normalizeWhatsAppPhone(rawPhone);
+  const phone10 = digits.length > 10 ? digits.slice(-10) : digits;
+  if (phone10.length !== 10) return false;
+  return Boolean(optOuts[phone10]);
+}
+
+/**
+ * Auto-record a phone number into clinic_private/whatsapp_opt_outs from the inbound webhook.
+ */
+export async function recordPhoneOptOut(db, {
+  phone,
+  reason = 'opted_out',
+  autoDetected = true,
+  note = ''
+} = {}) {
+  const digits = normalizeWhatsAppPhone(phone);
+  const phone10 = digits.length > 10 ? digits.slice(-10) : digits;
+  if (phone10.length !== 10) return null;
+
+  const col = db?.collection?.(WHATSAPP_OPT_OUT_COLLECTION);
+  const docRef = col?.doc?.(WHATSAPP_OPT_OUT_DOC_ID);
+  if (!docRef || typeof docRef.set !== 'function') return null;
+
+  const nowIso = new Date().toISOString();
+  const entry = {
+    reason: reason === 'wrong_number' ? 'wrong_number' : 'opted_out',
+    autoDetected: Boolean(autoDetected),
+    ...(note ? { note: String(note).trim().slice(0, 300) } : {}),
+    updatedAt: nowIso
+  };
+
+  await docRef.set(
+    {
+      optOuts: { [phone10]: entry },
+      updatedAt: nowIso
+    },
+    { merge: true }
+  );
+
+  return { phone10, entry };
+}

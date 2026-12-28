@@ -3,6 +3,8 @@ import {
   buildFollowupReminderComponents,
   ensureRxShareToken,
   getClinicSettings,
+  getWhatsAppOptOuts,
+  isPhoneInOptOuts,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
@@ -239,6 +241,8 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       byPhone.get(phoneDigits).push({ apt, ref: docSnap.ref });
     });
 
+    const optOuts = await getWhatsAppOptOuts(db);
+
     let matched = 0;
     let sent = 0;
     let skipped = 0;
@@ -291,6 +295,20 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
 
       const to = normalizeWhatsAppPhone(latestApt.patientPhone);
       if (!isValidWhatsAppPhone(to)) {
+        skipped += 1;
+        continue;
+      }
+
+      if (isPhoneInOptOuts(optOuts, to)) {
+        await writeWhatsAppLog(db, {
+          type: 'followup_reminder',
+          bookingId: latestApt.id,
+          to,
+          bucket: bucket.key,
+          targetDate: info.targetDateStr,
+          status: 'skipped_opted_out',
+          error: 'skipped_opted_out'
+        });
         skipped += 1;
         continue;
       }

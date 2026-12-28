@@ -3,9 +3,11 @@ import { getAdminDb, getAdminMessaging, sendError } from '../../_lib/passkeyServ
 import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
 import {
   buildWhatsAppLogExpiry,
+  detectAutoOptOutKeyword,
   formatMetaStatusError,
   getClinicSettings,
   normalizeWhatsAppPhone,
+  recordPhoneOptOut,
   sendTemplateMessage,
   upsertWhatsAppStatusLog,
   writeWhatsAppLog
@@ -181,6 +183,20 @@ export async function handleWebhook(req, res, deps = {}) {
             .replace(/[\r\n\t]+/g, ' ')
             .trim()
             .slice(0, 500);
+
+          // Auto-opt-out immediately on exact STOP / UNSUBSCRIBE replies (works 24/7)
+          if (senderPhone && text && detectAutoOptOutKeyword(text)) {
+            try {
+              await recordPhoneOptOut(db, {
+                phone: senderPhone,
+                reason: 'opted_out',
+                autoDetected: true,
+                note: text
+              });
+            } catch (optOutErr) {
+              console.warn('[whatsapp webhook] auto opt-out write failed:', optOutErr?.message || optOutErr);
+            }
+          }
 
           // Notify signed-in doctor devices via FCM push (never fail webhook ACK if push fails)
           try {

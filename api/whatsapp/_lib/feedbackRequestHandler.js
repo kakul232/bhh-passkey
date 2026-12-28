@@ -3,6 +3,8 @@ import {
   buildFeedbackComponents,
   ensureRxShareToken,
   getClinicSettings,
+  getWhatsAppOptOuts,
+  isPhoneInOptOuts,
   isValidBookingId,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
@@ -55,6 +57,18 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
     const to = normalizeWhatsAppPhone(apt.patientPhone);
     if (!isValidWhatsAppPhone(to)) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'invalid_phone' });
+    }
+
+    const optOuts = await getWhatsAppOptOuts(db);
+    if (isPhoneInOptOuts(optOuts, to)) {
+      await writeWhatsAppLog(db, {
+        type: 'feedback_request',
+        bookingId,
+        to,
+        status: 'skipped_opted_out',
+        error: 'skipped_opted_out'
+      });
+      return res.status(200).json({ ok: true, skipped: true, reason: 'skipped_opted_out' });
     }
 
     const rxShareToken = await ensureRxShareToken(db, apt);

@@ -11,6 +11,8 @@ import {
   ensureRxShareToken,
   fetchMetaPricingAnalytics,
   getClinicSettings,
+  getWhatsAppOptOuts,
+  isPhoneInOptOuts,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
@@ -256,6 +258,8 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
       .limit(50)
       .get();
 
+    const optOuts = await getWhatsAppOptOuts(db);
+
     let sent = 0;
     let skipped = 0;
     let failed = 0;
@@ -270,6 +274,18 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
 
       const to = normalizeWhatsAppPhone(apt.patientPhone);
       if (!isValidWhatsAppPhone(to)) {
+        skipped += 1;
+        continue;
+      }
+
+      if (isPhoneInOptOuts(optOuts, to)) {
+        await writeWhatsAppLog(db, {
+          type: 'feedback_queue',
+          bookingId: apt.id,
+          to,
+          status: 'skipped_opted_out',
+          error: 'skipped_opted_out'
+        });
         skipped += 1;
         continue;
       }

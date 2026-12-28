@@ -2,6 +2,8 @@ import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
   buildBookingConfirmationComponents,
   getClinicSettings,
+  getWhatsAppOptOuts,
+  isPhoneInOptOuts,
   isValidBookingId,
   isValidWhatsAppPhone,
   normalizeWhatsAppPhone,
@@ -60,6 +62,18 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
     const to = normalizeWhatsAppPhone(apt.patientPhone);
     if (!isValidWhatsAppPhone(to)) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'invalid_phone' });
+    }
+
+    const optOuts = await getWhatsAppOptOuts(db);
+    if (isPhoneInOptOuts(optOuts, to)) {
+      await writeWhatsAppLog(db, {
+        type: 'booking_confirmation',
+        bookingId,
+        to,
+        status: 'skipped_opted_out',
+        error: 'skipped_opted_out'
+      });
+      return res.status(200).json({ ok: true, skipped: true, reason: 'skipped_opted_out' });
     }
 
     const targets = resolveTemplateTargets(
