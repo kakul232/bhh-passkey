@@ -13,13 +13,13 @@ const TEST_APP_SECRET = 'test-whatsapp-app-secret-0123456789abcdef';
 let savedAppSecret;
 
 beforeEach(() => {
-  savedAppSecret = process.env.WHATSAPP_CRON_SECRET;
-  process.env.WHATSAPP_CRON_SECRET = TEST_APP_SECRET;
+  savedAppSecret = process.env.META_APP_SECRET;
+  process.env.META_APP_SECRET = TEST_APP_SECRET;
 });
 
 afterEach(() => {
-  if (savedAppSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
-  else process.env.WHATSAPP_CRON_SECRET = savedAppSecret;
+  if (savedAppSecret === undefined) delete process.env.META_APP_SECRET;
+  else process.env.META_APP_SECRET = savedAppSecret;
 });
 
 function createMockRes() {
@@ -384,7 +384,7 @@ test('booking/otp-send & otp-verify authenticate via bhh_otp, enforce cooldown/l
   }
 });
 
-test('booking session and OTP handlers fail closed when WHATSAPP_CRON_SECRET is missing or too short', async () => {
+test('booking session and OTP handlers fail closed when META_APP_SECRET is missing or too short', async () => {
   const db = createMockDb({
     appointments: {
       'BHH-1226-20001': {
@@ -399,8 +399,8 @@ test('booking session and OTP handlers fail closed when WHATSAPP_CRON_SECRET is 
   });
 
   for (const badSecret of [undefined, '', 'short-secret']) {
-    if (badSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
-    else process.env.WHATSAPP_CRON_SECRET = badSecret;
+    if (badSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = badSecret;
 
     const lookupRes = createMockRes();
     await handleBookingLookup(

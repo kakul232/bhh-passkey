@@ -21,9 +21,9 @@ const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const OTP_REGEX = /^\d{6}$/;
 
 function getSessionSecret() {
-  const appSecret = (process.env.WHATSAPP_CRON_SECRET || '').trim();
+  const appSecret = (process.env.META_APP_SECRET || '').trim();
   if (appSecret.length < 16) {
-    const err = new Error('WHATSAPP_CRON_SECRET must be configured and at least 16 characters.');
+    const err = new Error('META_APP_SECRET must be configured and at least 16 characters.');
     err.statusCode = 500;
     throw err;
   }

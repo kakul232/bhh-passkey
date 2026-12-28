@@ -778,9 +778,9 @@ test('process-feedback-queue sends missed completed appointments immediately', a
 
 test('webhook verifies Meta hub challenge and logs delivery statuses', async () => {
   const prevVerifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
-  const prevAppSecret = process.env.WHATSAPP_CRON_SECRET;
+  const prevAppSecret = process.env.META_APP_SECRET;
   process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = 'verify-me';
-  process.env.WHATSAPP_CRON_SECRET = TEST_WEBHOOK_SECRET;
+  process.env.META_APP_SECRET = TEST_WEBHOOK_SECRET;
   try {
     const resGet = createMockRes();
     await handleWebhook(
@@ -845,8 +845,8 @@ test('webhook verifies Meta hub challenge and logs delivery statuses', async () 
   } finally {
     if (prevVerifyToken === undefined) delete process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
     else process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = prevVerifyToken;
-    if (prevAppSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
-    else process.env.WHATSAPP_CRON_SECRET = prevAppSecret;
+    if (prevAppSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = prevAppSecret;
   }
 });
 
@@ -1626,10 +1626,10 @@ test('handleWhatsAppCron enforces cron secret, validates job, and runs feedback/
 test('webhook deduplicates repeated inbound msg.id, prevents duplicate push/forward, and still ACKs 200 on forward failure', async () => {
   const prevPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const prevAppSecret = process.env.WHATSAPP_CRON_SECRET;
+  const prevAppSecret = process.env.META_APP_SECRET;
   process.env.WHATSAPP_PHONE_NUMBER_ID = '123456';
   process.env.WHATSAPP_ACCESS_TOKEN = 'test-token';
-  process.env.WHATSAPP_CRON_SECRET = TEST_WEBHOOK_SECRET;
+  process.env.META_APP_SECRET = TEST_WEBHOOK_SECRET;
 
   try {
     const logsById = new Map();
@@ -1767,8 +1767,8 @@ test('webhook deduplicates repeated inbound msg.id, prevents duplicate push/forw
     else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhoneId;
     if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
     else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
-    if (prevAppSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
-    else process.env.WHATSAPP_CRON_SECRET = prevAppSecret;
+    if (prevAppSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = prevAppSecret;
   }
 });
 
@@ -2235,8 +2235,8 @@ test('outbound WhatsApp handlers skip and log skipped_opted_out when phone is in
 });
 
 test('webhookHandler auto-records STOP replies into clinic_private/whatsapp_opt_outs', async () => {
-  const prevAppSecret = process.env.WHATSAPP_CRON_SECRET;
-  process.env.WHATSAPP_CRON_SECRET = TEST_WEBHOOK_SECRET;
+  const prevAppSecret = process.env.META_APP_SECRET;
+  process.env.META_APP_SECRET = TEST_WEBHOOK_SECRET;
   try {
     const db = createMockDb({
       clinic_config: { settings: {} }
@@ -2286,26 +2286,26 @@ test('webhookHandler auto-records STOP replies into clinic_private/whatsapp_opt_
     assert.equal(optOuts['9988776655'].reason, 'opted_out');
     assert.equal(optOuts['9988776655'].autoDetected, true);
   } finally {
-    if (prevAppSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
-    else process.env.WHATSAPP_CRON_SECRET = prevAppSecret;
+    if (prevAppSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = prevAppSecret;
   }
 });
 
 test('webhook rejects unsigned, tampered, malformed, and unconfigured POST payloads', async () => {
-  const prevAppSecret = process.env.WHATSAPP_CRON_SECRET;
+  const prevAppSecret = process.env.META_APP_SECRET;
   try {
     const db = createMockDb();
     const body = { object: 'whatsapp_business_account', entry: [] };
     const { rawBody, signature } = signMetaPayload(body);
 
     // Unconfigured secret -> 503
-    delete process.env.WHATSAPP_CRON_SECRET;
+    delete process.env.META_APP_SECRET;
     const res503 = createMockRes();
     await handleWebhook({ method: 'POST', headers: { 'x-hub-signature-256': signature }, body }, res503, { db, rawBody });
     assert.equal(res503.statusCode, 503);
 
     // Missing signature -> 401
-    process.env.WHATSAPP_CRON_SECRET = TEST_WEBHOOK_SECRET;
+    process.env.META_APP_SECRET = TEST_WEBHOOK_SECRET;
     const resNoSig = createMockRes();
     await handleWebhook({ method: 'POST', headers: {}, body }, resNoSig, { db, rawBody });
     assert.equal(resNoSig.statusCode, 401);
@@ -2351,8 +2351,8 @@ test('webhook rejects unsigned, tampered, malformed, and unconfigured POST paylo
     await handleWebhook({ method: 'POST', headers: { 'x-hub-signature-256': badJsonSig } }, resSignedBadJson, { db, rawBody: badJsonRaw });
     assert.equal(resSignedBadJson.statusCode, 400);
   } finally {
-    if (prevAppSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
-    else process.env.WHATSAPP_CRON_SECRET = prevAppSecret;
+    if (prevAppSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = prevAppSecret;
   }
 });
 

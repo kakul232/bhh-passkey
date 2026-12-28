@@ -67,10 +67,10 @@ export function isValidVerifyToken(provided, expected) {
 
 /**
  * Verify Meta Cloud API X-Hub-Signature-256 HMAC-SHA256 signature against exact raw body bytes.
- * Fails closed: 503 when WHATSAPP_CRON_SECRET is missing, 401 when signature or rawBody is missing/invalid.
+ * Fails closed: 503 when META_APP_SECRET is missing, 401 when signature or rawBody is missing/invalid.
  */
 export function verifyMetaWebhookSignature({ rawBody, signatureHeader, appSecret } = {}) {
-  const secret = String(appSecret ?? process.env.WHATSAPP_CRON_SECRET ?? '').trim();
+  const secret = String(appSecret ?? process.env.META_APP_SECRET ?? '').trim();
   if (!secret) {
     return { ok: false, status: 503, error: 'Webhook app secret is not configured.' };
   }
@@ -127,7 +127,7 @@ export async function handleWebhook(req, res, deps = {}) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const appSecret = String(deps.appSecret ?? process.env.WHATSAPP_CRON_SECRET ?? '').trim();
+  const appSecret = String(deps.appSecret ?? process.env.META_APP_SECRET ?? '').trim();
   const sigHeader = req.headers?.['x-hub-signature-256'] || req.headers?.['X-Hub-Signature-256'] || '';
   const rawBody = deps.rawBody ?? req.rawBody ?? null;
   const sigCheck = verifyMetaWebhookSignature({ rawBody, signatureHeader: sigHeader, appSecret });
