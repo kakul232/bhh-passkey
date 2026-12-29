@@ -14,6 +14,7 @@ import {
   isPhoneInOptOuts,
   isValidBookingId,
   isValidWhatsAppPhone,
+  listMetaTemplates,
   normalizeWhatsAppPhone,
   parseWhatsAppTemplates,
   resolveTemplateLogText,
@@ -71,6 +72,59 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
   if (handleCors(req, res)) return;
   if (req.method === 'GET') {
     const view = getQueryParam(req, 'view');
+    if (view === 'templates') {
+      try {
+        const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
+        const decoded = await verifyFn(req);
+        if (!decoded?.email || !isAuthorizedDoctorEmail(decoded.email)) {
+          return res.status(403).json({ ok: false, error: 'Authorized doctor account required.' });
+        }
+
+        const forceRefresh = getQueryParam(req, 'refresh') === '1';
+        const result = await listMetaTemplates({
+          fetchImpl: deps.fetchImpl || fetch,
+          forceRefresh
+        });
+
+        if (!result.ok) {
+          return res.status(result.status || 502).json({
+            ok: false,
+            error: result.error || 'Could not list Meta WhatsApp templates.'
+          });
+        }
+
+        const templates = result.templates.map((t) => {
+          const inspected = inspectTemplateSchema(t);
+          const placeholderCount =
+            (inspected.header?.format === 'IMAGE' ? 1 : (inspected.header?.placeholders?.length || 0))
+            + (inspected.body?.placeholders?.length || 0)
+            + (inspected.buttons?.filter((b) => b.isDynamic).length || 0);
+          return {
+            name: t.templateName,
+            language: t.languageCode,
+            status: t.status,
+            category: t.category || '',
+            parameterFormat: inspected.parameterFormat || 'POSITIONAL',
+            placeholderCount
+          };
+        });
+
+        return res.status(200).json({
+          ok: true,
+          templates,
+          count: templates.length,
+          fetchedAt: new Date(result.fetchedAt).toISOString(),
+          fromCache: Boolean(result.fromCache)
+        });
+      } catch (err) {
+        const status = err?.statusCode === 401 ? 401 : (err?.statusCode === 403 ? 403 : 500);
+        if (status === 401 || status === 403) {
+          return res.status(status).json({ ok: false, error: err.message || 'Authentication required.' });
+        }
+        return sendError(res, err, 'Could not fetch available WhatsApp templates.');
+      }
+    }
+
     if (view === 'template-schema') {
       try {
         const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;

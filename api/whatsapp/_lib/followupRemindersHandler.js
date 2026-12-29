@@ -173,6 +173,11 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
     const todayIst = getTodayIstIso(now);
     const dryRun = Boolean(req.body?.dryRun || req.query?.dryRun === 'true');
     const force = Boolean(req.body?.force || req.query?.force === 'true');
+    const overrideDaysRaw = Array.isArray(req.body?.days) ? req.body.days : null;
+    const overrideTemplate = String(req.body?.template || req.query?.template || '').trim();
+    const overrideLang = String(req.body?.lang || req.query?.lang || '').trim();
+    const dedupeByTemplate = String(req.body?.dedupeBy || req.query?.dedupeBy || 'bucket').trim().toLowerCase() === 'template';
+    const hasCustomTarget = Boolean(overrideDaysRaw || overrideTemplate || overrideLang || dedupeByTemplate);
 
     const clinicSettings = await getClinicSettings(db);
     if (clinicSettings.whatsappAutoFollowupEnabled === false) {
@@ -180,7 +185,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
     }
 
     const { days: configuredDays, map: triggerBuckets } = resolveFollowupTriggerBuckets(
-      clinicSettings.whatsappFollowupReminderDays
+      overrideDaysRaw ?? clinicSettings.whatsappFollowupReminderDays
     );
     if (configuredDays.length === 0) {
       return res.status(200).json({
@@ -191,8 +196,13 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
       });
     }
 
-    // Daily idempotency guard: avoids re-scanning 6+ months of appointments if cron
-    // hits `job=followup` or `job=both` more than once in the same IST day.
+    // Daily idempotency guard:
+    // - Default scheduled run uses legacy `lastRunDateIst`.
+    // - Custom cron runs (override days/template) key per `days:template` in `lastRunByKey`
+    //   so separate crons (e.g. Day 0 custom template + Day -3/-7 default) don't block each other.
+    const guardKey = hasCustomTarget
+      ? `${configuredDays.join(',')}:${overrideTemplate || 'default'}:${overrideLang || 'default'}`
+      : '';
     let followupStateRef = null;
     if (!dryRun && !force) {
       try {
@@ -200,13 +210,18 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         if (typeof privateCol?.doc === 'function') {
           followupStateRef = privateCol.doc('whatsapp_followup_state');
           const stateSnap = await followupStateRef.get();
-          if (stateSnap?.exists && stateSnap.data()?.lastRunDateIst === todayIst) {
+          const stateData = stateSnap?.exists ? (stateSnap.data() || {}) : {};
+          const alreadyRan = hasCustomTarget
+            ? stateData.lastRunByKey?.[guardKey] === todayIst
+            : stateData.lastRunDateIst === todayIst;
+          if (alreadyRan) {
             return res.status(200).json({
               ok: true,
               job: 'followup',
               todayIst,
               skipped: true,
               reason: 'already_ran_today',
+              ...(hasCustomTarget ? { guardKey } : {}),
               matched: 0,
               sent: 0,
               failed: 0
@@ -286,8 +301,11 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         continue;
       }
 
+      const sentStampKey = dedupeByTemplate && overrideTemplate
+        ? `${bucket.key}:${overrideTemplate}`
+        : bucket.key;
       const alreadySentMap = latestApt.whatsappFollowupRemindersSent || {};
-      if (alreadySentMap[bucket.key]) {
+      if (alreadySentMap[sentStampKey]) {
         skipped += 1;
         continue;
       }
@@ -314,7 +332,17 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
 
       let targets;
       try {
-        targets = resolveTemplateTargets('followup', clinicSettings, latestApt.preferredLang);
+        if (overrideTemplate) {
+          targets = [{
+            templateName: overrideTemplate,
+            languageCode: overrideLang || clinicSettings.whatsappSelectedTemplateLangs?.followup || clinicSettings.whatsappDefaultLang || 'en'
+          }];
+        } else {
+          targets = resolveTemplateTargets('followup', clinicSettings, latestApt.preferredLang);
+          if (overrideLang) {
+            targets = targets.map((t) => ({ ...t, languageCode: overrideLang }));
+          }
+        }
       } catch (err) {
         return res.status(200).json({
           ok: true,
@@ -336,14 +364,14 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         continue;
       }
 
-      pendingJobs.push({ latest, latestApt, to, bucket, info, targets });
+      pendingJobs.push({ latest, latestApt, to, bucket, sentStampKey, info, targets });
     }
 
     // Send in bounded parallel batches of 5 so large runs finish well under cron-job.org's 30s timeout
     const BATCH_SIZE = 5;
     for (let i = 0; i < pendingJobs.length; i += BATCH_SIZE) {
       const batch = pendingJobs.slice(i, i + BATCH_SIZE);
-      await Promise.all(batch.map(async ({ latest, latestApt, to, bucket, info, targets }) => {
+      await Promise.all(batch.map(async ({ latest, latestApt, to, bucket, sentStampKey, info, targets }) => {
         const rxShareToken = await ensureRxShareToken(db, latestApt);
 
         let anySuccess = false;
@@ -404,7 +432,7 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
         if (anySuccess) {
           sent += 1;
           await latest.ref.update({
-            [`whatsappFollowupRemindersSent.${bucket.key}`]: new Date().toISOString()
+            [`whatsappFollowupRemindersSent.${sentStampKey}`]: new Date().toISOString()
           });
         } else if (allSkipped) {
           skipped += 1;
@@ -416,17 +444,39 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
 
     if (!dryRun && failed === 0 && followupStateRef && typeof followupStateRef.set === 'function') {
       try {
-        await followupStateRef.set(
-          {
-            lastRunDateIst: todayIst,
-            lastRunAt: new Date(now instanceof Date ? now.getTime() : Date.now()).toISOString(),
-            matched,
-            sent,
-            skipped,
-            failed
-          },
-          { merge: true }
-        );
+        const nowIso = new Date(now instanceof Date ? now.getTime() : Date.now()).toISOString();
+        const statePayload = hasCustomTarget
+          ? {
+              [`lastRunByKey.${guardKey}`]: todayIst,
+              lastRunAt: nowIso,
+              matched,
+              sent,
+              skipped,
+              failed
+            }
+          : {
+              lastRunDateIst: todayIst,
+              lastRunAt: nowIso,
+              matched,
+              sent,
+              skipped,
+              failed
+            };
+        if (hasCustomTarget && typeof followupStateRef.update === 'function') {
+          await followupStateRef.update(statePayload).catch(() =>
+            followupStateRef.set(
+              { lastRunByKey: { [guardKey]: todayIst }, lastRunAt: nowIso, matched, sent, skipped, failed },
+              { merge: true }
+            )
+          );
+        } else {
+          await followupStateRef.set(
+            hasCustomTarget
+              ? { lastRunByKey: { [guardKey]: todayIst }, lastRunAt: nowIso, matched, sent, skipped, failed }
+              : statePayload,
+            { merge: true }
+          );
+        }
       } catch {
         // Non-fatal: never fail the cron response after messages were sent.
       }

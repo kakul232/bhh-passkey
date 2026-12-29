@@ -17,6 +17,9 @@ export function buildWhatsAppLogExpiry(nowMs = Date.now()) {
 const templateMemoryCache = new Map();
 const inFlightTemplateFetches = new Map();
 let wabaIdMemoryCache = null;
+let templateListCache = null;
+const TEMPLATE_LIST_CACHE_TTL_MS = 60 * 1000; // 60s
+const TEMPLATE_LIST_MAX_PAGES = 5;
 
 /**
  * Normalize an Indian or international phone number to WhatsApp Cloud API digits (e.g. 91XXXXXXXXXX).
@@ -833,6 +836,7 @@ export function clearMetaTemplateCache() {
   templateMemoryCache.clear();
   inFlightTemplateFetches.clear();
   wabaIdMemoryCache = null;
+  templateListCache = null;
 }
 
 /**
@@ -1705,6 +1709,130 @@ async function fetchMetaTemplateSchema({
     return {
       schema: null,
       error: err?.message || `Failed fetching template "${templateName}" from Meta.`
+    };
+  }
+}
+
+const TEMPLATE_STATUS_SORT_RANK = {
+  APPROVED: 0,
+  PENDING: 1,
+  IN_APPEAL: 2,
+  PAUSED: 3,
+  REJECTED: 4,
+  DISABLED: 5
+};
+
+/**
+ * List all WhatsApp message templates in the clinic's WABA from Meta Graph API.
+ * Includes APPROVED, PENDING, and other statuses so newly created templates appear immediately.
+ */
+export async function listMetaTemplates({
+  fetchImpl = fetch,
+  nowMs = Date.now(),
+  forceRefresh = false
+} = {}) {
+  const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  if (!accessToken) {
+    return { ok: false, status: 503, error: 'WHATSAPP_ACCESS_TOKEN is not configured.' };
+  }
+
+  if (!forceRefresh && templateListCache && (nowMs - templateListCache.fetchedAtMs) < TEMPLATE_LIST_CACHE_TTL_MS) {
+    return {
+      ok: true,
+      templates: templateListCache.templates,
+      fetchedAt: templateListCache.fetchedAtMs,
+      fromCache: true
+    };
+  }
+
+  const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || DEFAULT_GRAPH_VERSION).trim();
+  const wabaId = await resolveWabaId({ accessToken, graphVersion, fetchImpl, nowMs });
+  if (!wabaId) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Could not resolve WhatsApp Business Account ID. Ensure WHATSAPP_ACCESS_TOKEN has whatsapp_business_management scope or set WHATSAPP_BUSINESS_ACCOUNT_ID.'
+    };
+  }
+
+  try {
+    let nextUrl = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}/message_templates`
+      + `?fields=name,language,status,category,parameter_format,components&limit=100`;
+    const collected = [];
+
+    for (let page = 0; page < TEMPLATE_LIST_MAX_PAGES && nextUrl; page += 1) {
+      const res = await fetchImpl(nextUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: getTimeoutSignal(7000)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status === 401 || res.status === 403 ? res.status : 502,
+          error: data?.error?.message || `Meta API error (${res.status}) while listing templates.`
+        };
+      }
+
+      const items = Array.isArray(data?.data) ? data.data : [];
+      for (const entry of items) {
+        const templateName = String(entry?.name || '').trim();
+        const languageCode = String(entry?.language || '').trim();
+        if (!templateName || !languageCode) continue;
+
+        const components = Array.isArray(entry?.components) ? entry.components : [];
+        const bodyComp = components.find(
+          (c) => String(c?.type || '').toUpperCase() === 'BODY' && typeof c?.text === 'string'
+        );
+        const normalized = {
+          templateName,
+          languageCode,
+          metaLanguage: languageCode,
+          status: String(entry?.status || 'UNKNOWN').toUpperCase(),
+          category: String(entry?.category || '').toUpperCase(),
+          parameterFormat: String(entry?.parameter_format || 'POSITIONAL').toUpperCase(),
+          components,
+          bodyText: bodyComp?.text || '',
+          wabaId
+        };
+        collected.push(normalized);
+
+        if (components.length > 0) {
+          templateMemoryCache.set(toTemplateCacheDocId(templateName, languageCode), {
+            schema: normalized,
+            fetchedAtMs: nowMs
+          });
+        }
+      }
+
+      nextUrl = typeof data?.paging?.next === 'string' && data.paging.next.startsWith('https://graph.facebook.com/')
+        ? data.paging.next
+        : '';
+    }
+
+    collected.sort((a, b) => {
+      const rankA = TEMPLATE_STATUS_SORT_RANK[a.status] ?? 9;
+      const rankB = TEMPLATE_STATUS_SORT_RANK[b.status] ?? 9;
+      if (rankA !== rankB) return rankA - rankB;
+      const nameCmp = a.templateName.localeCompare(b.templateName);
+      if (nameCmp !== 0) return nameCmp;
+      return a.languageCode.localeCompare(b.languageCode);
+    });
+
+    templateListCache = { templates: collected, fetchedAtMs: nowMs };
+    return {
+      ok: true,
+      templates: collected,
+      fetchedAt: nowMs,
+      fromCache: false
+    };
+  } catch (err) {
+    console.warn('Failed listing Meta templates:', err?.message || err);
+    return {
+      ok: false,
+      status: 502,
+      error: err?.message || 'Failed listing templates from Meta.'
     };
   }
 }

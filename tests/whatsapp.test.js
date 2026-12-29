@@ -32,6 +32,7 @@ import { handleFeedbackRequest } from '../api/whatsapp/_lib/feedbackRequestHandl
 import { handleProcessFeedbackQueue } from '../api/whatsapp/_lib/processFeedbackQueueHandler.js';
 import { handleWebhook, isValidVerifyToken, verifyMetaWebhookSignature } from '../api/whatsapp/_lib/webhookHandler.js';
 import { handleWhatsAppCron } from '../api/whatsapp/_lib/cronHandler.js';
+import { handleSendWhatsApp } from '../api/whatsapp/_lib/sendHandler.js';
 
 const TEST_WEBHOOK_SECRET = 'test-meta-app-secret-0123456789abcdef';
 
@@ -2710,6 +2711,206 @@ test('GET /api/whatsapp/booking-confirmation works without WHATSAPP_TEMPLATES an
     else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
     if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
     else process.env.DR_EMAIL_ID = prevDr;
+  }
+});
+
+test('GET /api/whatsapp/booking-confirmation?view=templates lists APPROVED and PENDING templates with refresh bypass', async () => {
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevDr = process.env.DR_EMAIL_ID;
+
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = 'waba_test_list';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test_token';
+  process.env.DR_EMAIL_ID = JSON.stringify(['dr.barmanhomeohall@gmail.com']);
+  clearMetaTemplateCache();
+
+  let fetchCalls = 0;
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: [
+          {
+            name: 'bhh_new_pending',
+            language: 'en',
+            status: 'PENDING',
+            category: 'UTILITY',
+            components: [{ type: 'BODY', text: 'Pending {{1}}' }]
+          },
+          {
+            name: 'bhh_confirmation_as',
+            language: 'en',
+            status: 'APPROVED',
+            category: 'UTILITY',
+            components: [{ type: 'BODY', text: 'Hi {{1}} {{2}}' }]
+          }
+        ]
+      })
+    };
+  };
+
+  try {
+    const deniedRes = createMockRes();
+    await handleBookingConfirmation(
+      { method: 'GET', query: { view: 'templates' }, headers: {} },
+      deniedRes,
+      { verifyBearerToken: async () => ({ email: 'patient@example.com' }), fetchImpl }
+    );
+    assert.equal(deniedRes.statusCode, 403);
+
+    const okRes = createMockRes();
+    await handleBookingConfirmation(
+      { method: 'GET', query: { view: 'templates' }, headers: {} },
+      okRes,
+      { verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }), fetchImpl }
+    );
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.ok, true);
+    assert.equal(okRes.body.count, 2);
+    assert.equal(okRes.body.templates[0].name, 'bhh_confirmation_as');
+    assert.equal(okRes.body.templates[0].status, 'APPROVED');
+    assert.equal(okRes.body.templates[1].name, 'bhh_new_pending');
+    assert.equal(okRes.body.templates[1].status, 'PENDING');
+    assert.equal(fetchCalls, 1);
+
+    const cachedRes = createMockRes();
+    await handleBookingConfirmation(
+      { method: 'GET', query: { view: 'templates' }, headers: {} },
+      cachedRes,
+      { verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }), fetchImpl }
+    );
+    assert.equal(cachedRes.body.fromCache, true);
+    assert.equal(fetchCalls, 1);
+
+    const freshRes = createMockRes();
+    await handleBookingConfirmation(
+      { method: 'GET', query: { view: 'templates', refresh: '1' }, headers: {} },
+      freshRes,
+      { verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }), fetchImpl }
+    );
+    assert.equal(freshRes.body.fromCache, false);
+    assert.equal(fetchCalls, 2);
+  } finally {
+    clearMetaTemplateCache();
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
+    else process.env.DR_EMAIL_ID = prevDr;
+  }
+});
+
+test('POST /api/whatsapp/send enforces auth and routes custom followup days/template with separate daily guard', async () => {
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevPhone = process.env.WHATSAPP_PHONE_NUMBER_ID;
+
+  process.env.WHATSAPP_CRON_SECRET = 'cron_secret_123';
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = 'waba_test_send';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'test_token';
+  process.env.WHATSAPP_PHONE_NUMBER_ID = '12345';
+  clearMetaTemplateCache();
+
+  try {
+    const unauthRes = createMockRes();
+    await handleSendWhatsApp(
+      { method: 'POST', headers: {}, body: { process: 'followup', days: [0] } },
+      unauthRes,
+      { verifyBearerToken: async () => { throw Object.assign(new Error('Missing token'), { statusCode: 401 }); } }
+    );
+    assert.equal(unauthRes.statusCode, 401);
+
+    const todayIst = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+
+    const savedState = { lastRunDateIst: todayIst };
+    const db = {
+      collection(name) {
+        if (name === 'clinic_config') {
+          return {
+            doc() {
+              return {
+                get: async () => ({
+                  exists: true,
+                  data: () => ({
+                    clinicSettings: {
+                      whatsappAutoFollowupEnabled: true,
+                      whatsappFollowupReminderDays: [0, -3, -7]
+                    }
+                  })
+                })
+              };
+            }
+          };
+        }
+        if (name === 'clinic_private') {
+          return {
+            doc(docId) {
+              if (docId === 'whatsapp_followup_state') {
+                return {
+                  get: async () => ({ exists: true, data: () => savedState }),
+                  set: async (data) => { Object.assign(savedState, data); },
+                  update: async (data) => { Object.assign(savedState, data); }
+                };
+              }
+              return { get: async () => ({ exists: false, data: () => ({}) }) };
+            }
+          };
+        }
+        if (name === 'appointments') {
+          return {
+            where() { return this; },
+            orderBy() { return this; },
+            limit() { return this; },
+            get: async () => ({ docs: [] })
+          };
+        }
+        return {
+          doc: () => ({ get: async () => ({ exists: false }), set: async () => {} }),
+          add: async () => ({})
+        };
+      }
+    };
+
+    const cronRes = createMockRes();
+    await handleSendWhatsApp(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron_secret_123' },
+        body: {
+          template: 'bhh_followup_0days',
+          lang: 'en',
+          process: 'followup',
+          to: 'all',
+          days: [0],
+          dryRun: false
+        }
+      },
+      cronRes,
+      { db, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }
+    );
+    assert.equal(cronRes.statusCode, 200);
+    assert.equal(cronRes.body.ok, true);
+    assert.equal(cronRes.body.skipped, 0);
+    assert.deepEqual(cronRes.body.configuredDays, [0]);
+  } finally {
+    clearMetaTemplateCache();
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevPhone === undefined) delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+    else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhone;
   }
 });
 

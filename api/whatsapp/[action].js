@@ -2,6 +2,7 @@ import { handleCors } from '../_lib/passkeyServer.js';
 import { handleBookingConfirmation } from './_lib/bookingConfirmationHandler.js';
 import { handleFeedbackRequest } from './_lib/feedbackRequestHandler.js';
 import { handleProcessFeedbackQueue } from './_lib/processFeedbackQueueHandler.js';
+import { handleSendWhatsApp } from './_lib/sendHandler.js';
 import { handleWebhook } from './_lib/webhookHandler.js';
 
 export const config = {
@@ -63,7 +64,7 @@ export default async function handler(req, res) {
   }
 
   if (
-    (action === 'booking-confirmation' || action === 'feedback-request' || action === 'process-feedback-queue') &&
+    (action === 'booking-confirmation' || action === 'feedback-request' || action === 'process-feedback-queue' || action === 'send') &&
     req.method === 'POST' &&
     (req.body === undefined || req.body === null || typeof req.body === 'string' || Buffer.isBuffer(req.body))
   ) {
@@ -83,6 +84,7 @@ export default async function handler(req, res) {
   if (action === 'booking-confirmation') return handleBookingConfirmation(req, res);
   if (action === 'feedback-request') return handleFeedbackRequest(req, res);
   if (action === 'process-feedback-queue') return handleProcessFeedbackQueue(req, res);
+  if (action === 'send') return handleSendWhatsApp(req, res);
 
   if (handleCors(req, res)) return;
   return res.status(404).json({ error: `Unknown whatsapp endpoint: ${action || 'none'}` });
