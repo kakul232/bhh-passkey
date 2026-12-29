@@ -6,6 +6,7 @@ import {
   verifyFirebaseBearerToken
 } from '../../_lib/passkeyServer.js';
 import {
+  buildAutoTemplateComponents,
   getCachedMetaTemplateSchemaWithMeta,
   getClinicSettings,
   getWhatsAppOptOuts,
@@ -17,6 +18,7 @@ import {
   parseWhatsAppTemplates,
   resolveTemplateLogText,
   resolveTemplateTargets,
+  sendTemplateMessage,
   sendTemplateMessageWithAutoParams,
   suggestTemplateParamMap,
   TEMPLATE_PARAM_CATALOG,
@@ -24,6 +26,25 @@ import {
 } from './metaClient.js';
 
 const VALID_TEMPLATE_KINDS = new Set(['booking', 'feedback', 'followup', 'otp']);
+
+function buildSampleTestContext(to) {
+  return {
+    apt: {
+      id: 'BHH-65830',
+      patientName: 'Latika Das',
+      patientPhone: to,
+      date: '2026-12-29',
+      timeSlot: '10:00 AM',
+      type: 'In-Clinic Consultation',
+      rxShareToken: 'AbCdEf123456'
+    },
+    statusLabel: 'Due Today',
+    targetDateStr: '2026-12-29',
+    rxShareToken: 'AbCdEf123456',
+    otp: '482910',
+    purpose: 'Login'
+  };
+}
 
 function getQueryParam(req, key) {
   const raw = req?.query?.[key];
@@ -114,6 +135,134 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
   }
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // Doctor-authenticated live template test send using sample values (and optional unsaved paramMap)
+  if (req.body?.action === 'test-template') {
+    try {
+      const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
+      const decoded = await verifyFn(req);
+      if (!decoded?.email || !isAuthorizedDoctorEmail(decoded.email)) {
+        return res.status(403).json({ ok: false, error: 'Authorized doctor account required.' });
+      }
+
+      const to = normalizeWhatsAppPhone(req.body?.to || '');
+      if (!isValidWhatsAppPhone(to)) {
+        return res.status(400).json({ ok: false, error: 'Enter a valid recipient phone number (10–15 digits).' });
+      }
+
+      const templateName = String(req.body?.templateName || '').trim();
+      const languageCode = String(req.body?.languageCode || '').trim();
+      const rawKind = String(req.body?.kind || 'booking').trim().toLowerCase();
+      const kind = VALID_TEMPLATE_KINDS.has(rawKind) ? rawKind : 'booking';
+
+      if (!templateName || !languageCode) {
+        return res.status(400).json({ ok: false, error: 'Template name and language code are required.' });
+      }
+
+      const db = deps.db || getAdminDb();
+      const fetchImpl = deps.fetchImpl || fetch;
+      const clinicSettings = await getClinicSettings(db);
+
+      const schemaResult = await getCachedMetaTemplateSchemaWithMeta({
+        db,
+        templateName,
+        languageCode,
+        fetchImpl,
+        forceRefresh: false
+      });
+
+      if (!schemaResult.schema || !Array.isArray(schemaResult.schema.components)) {
+        return res.status(404).json({
+          ok: false,
+          error: schemaResult.error || `Template "${templateName}" (${languageCode}) could not be loaded from Meta.`
+        });
+      }
+
+      const sampleCtx = buildSampleTestContext(to);
+      const overrideMap = req.body?.paramMap && typeof req.body.paramMap === 'object'
+        ? req.body.paramMap
+        : (clinicSettings?.whatsappTemplateParamMaps?.[kind] || null);
+
+      let built;
+      try {
+        built = buildAutoTemplateComponents({
+          schema: schemaResult.schema,
+          kind,
+          paramMap: overrideMap,
+          context: { ...sampleCtx, clinicSettings }
+        });
+      } catch (mapErr) {
+        return res.status(400).json({
+          ok: false,
+          error: mapErr?.message || 'Template parameters are incomplete or invalid.'
+        });
+      }
+
+      const result = await sendTemplateMessage({
+        to,
+        templateName,
+        languageCode,
+        components: built.components,
+        fetchImpl
+      });
+
+      try {
+        await writeWhatsAppLog(db, {
+          type: 'template_test',
+          to,
+          sentBy: decoded.email,
+          templateName,
+          languageCode,
+          text: await resolveTemplateLogText({
+            db,
+            fetchImpl,
+            kind,
+            apt: sampleCtx.apt,
+            clinicSettings,
+            languageCode,
+            templateName,
+            bodyText: built.bodyText || null,
+            bodyParamValues: built.bodyParamValues || null,
+            bodyParamMap: built.bodyParamMap || null
+          }),
+          status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
+          messageId: result.messageId || null,
+          error: result.error || result.reason || null
+        });
+      } catch (logErr) {
+        console.warn('[whatsapp] template test log write skipped:', logErr?.message || logErr);
+      }
+
+      if (!result.ok) {
+        if (result.skipped) {
+          return res.status(200).json({
+            ok: true,
+            skipped: true,
+            reason: result.reason || 'whatsapp_not_configured'
+          });
+        }
+        return res.status(502).json({
+          ok: false,
+          error: result.error || 'Meta rejected the test template message.'
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        to,
+        templateName,
+        languageCode,
+        messageId: result.messageId || null,
+        sentAt: new Date().toISOString()
+      });
+    } catch (err) {
+      const status = err?.statusCode === 401 ? 401 : (err?.statusCode === 403 ? 403 : 500);
+      if (status === 401 || status === 403) {
+        return res.status(status).json({ ok: false, error: err.message || 'Authentication required.' });
+      }
+      return sendError(res, err, 'Could not send test WhatsApp template.');
+    }
   }
 
   try {
