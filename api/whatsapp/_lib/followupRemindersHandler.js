@@ -1,6 +1,5 @@
 import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
-  buildFollowupReminderComponents,
   ensureRxShareToken,
   getClinicSettings,
   getWhatsAppOptOuts,
@@ -9,7 +8,7 @@ import {
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
   resolveTemplateTargets,
-  sendTemplateMessage,
+  sendTemplateMessageWithAutoParams,
   writeWhatsAppLog
 } from './metaClient.js';
 
@@ -353,20 +352,18 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
           const statusLabel = isAssameseTemplate(languageCode, templateName, clinicSettings.whatsappDefaultLang)
             ? bucket.label
             : (bucket.enLabel || bucket.label);
-          const components = buildFollowupReminderComponents(
-            latestApt,
-            statusLabel,
-            info.targetDateStr,
-            rxShareToken,
-            clinicSettings
-          );
-
-          const result = await sendTemplateMessage({
+          const { result, resolved } = await sendTemplateMessageWithAutoParams({
             to,
             templateName,
             languageCode,
-            components,
-            fetchImpl
+            kind: 'followup',
+            db,
+            fetchImpl,
+            clinicSettings,
+            apt: latestApt,
+            statusLabel,
+            targetDateStr: info.targetDateStr,
+            rxShareToken
           });
 
           await writeWhatsAppLog(db, {
@@ -386,7 +383,10 @@ export async function handleProcessFollowupReminders(req, res, deps = {}) {
               languageCode,
               templateName,
               statusLabel,
-              targetDateStr: info.targetDateStr
+              targetDateStr: info.targetDateStr,
+              bodyText: resolved?.bodyText || null,
+              bodyParamValues: resolved?.bodyParamValues || null,
+              bodyParamMap: resolved?.bodyParamMap || null
             }),
             status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
             messageId: result.messageId || null,

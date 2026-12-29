@@ -7,7 +7,6 @@ import {
   verifyFirebaseBearerToken
 } from '../../_lib/passkeyServer.js';
 import {
-  buildFeedbackComponents,
   ensureRxShareToken,
   fetchMetaPricingAnalytics,
   getClinicSettings,
@@ -17,7 +16,7 @@ import {
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
   resolveTemplateTargets,
-  sendTemplateMessage,
+  sendTemplateMessageWithAutoParams,
   sendTextMessage,
   writeWhatsAppLog
 } from './metaClient.js';
@@ -296,19 +295,22 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
         clinicSettings,
         apt.preferredLang
       );
-      const components = buildFeedbackComponents(apt, rxShareToken, '', clinicSettings);
 
       let primaryMessageId = null;
       let anySuccess = false;
       let allSkipped = true;
 
       for (const { templateName, languageCode } of targets) {
-        const result = await sendTemplateMessage({
+        const { result, resolved } = await sendTemplateMessageWithAutoParams({
           to,
           templateName,
           languageCode,
-          components,
-          fetchImpl
+          kind: 'feedback',
+          db,
+          fetchImpl,
+          clinicSettings,
+          apt,
+          rxShareToken
         });
 
         await writeWhatsAppLog(db, {
@@ -324,7 +326,10 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
             apt,
             clinicSettings,
             languageCode,
-            templateName
+            templateName,
+            bodyText: resolved?.bodyText || null,
+            bodyParamValues: resolved?.bodyParamValues || null,
+            bodyParamMap: resolved?.bodyParamMap || null
           }),
           status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
           messageId: result.messageId || null,

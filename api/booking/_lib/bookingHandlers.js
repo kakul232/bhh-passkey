@@ -1,12 +1,11 @@
 import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import { getAdminDb, getAdminMessaging, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
-  buildOtpComponents,
   getClinicSettings,
   isValidBookingId,
   normalizeWhatsAppPhone,
   resolveTemplateTargets,
-  sendTemplateMessage,
+  sendTemplateMessageWithAutoParams,
   writeWhatsAppLog
 } from '../../whatsapp/_lib/metaClient.js';
 import { sendFcmPatientPush } from '../../push/_lib/fcmClient.js';
@@ -558,14 +557,16 @@ export async function handleBookingOtpSend(req, res, deps = {}) {
     }
     const [otpTarget] = resolveTemplateTargets('otp', clinicSettings);
     const { templateName, languageCode } = otpTarget;
-    const components = buildOtpComponents(otp);
-
-    const waResult = await sendTemplateMessage({
+    const { result: waResult } = await sendTemplateMessageWithAutoParams({
       to,
       templateName,
       languageCode,
-      components,
-      fetchImpl
+      kind: 'otp',
+      db,
+      fetchImpl,
+      clinicSettings,
+      otp,
+      purpose: 'Login'
     });
 
     await writeWhatsAppLog(db, {

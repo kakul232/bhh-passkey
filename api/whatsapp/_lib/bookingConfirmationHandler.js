@@ -1,8 +1,15 @@
-import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
-  buildBookingConfirmationComponents,
+  getAdminDb,
+  handleCors,
+  isAuthorizedDoctorEmail,
+  sendError,
+  verifyFirebaseBearerToken
+} from '../../_lib/passkeyServer.js';
+import {
+  getCachedMetaTemplateSchemaWithMeta,
   getClinicSettings,
   getWhatsAppOptOuts,
+  inspectTemplateSchema,
   isPhoneInOptOuts,
   isValidBookingId,
   isValidWhatsAppPhone,
@@ -10,18 +17,96 @@ import {
   parseWhatsAppTemplates,
   resolveTemplateLogText,
   resolveTemplateTargets,
-  sendTemplateMessage,
+  sendTemplateMessageWithAutoParams,
+  suggestTemplateParamMap,
+  TEMPLATE_PARAM_CATALOG,
   writeWhatsAppLog
 } from './metaClient.js';
 
+const VALID_TEMPLATE_KINDS = new Set(['booking', 'feedback', 'followup', 'otp']);
+
+function getQueryParam(req, key) {
+  const raw = req?.query?.[key];
+  if (Array.isArray(raw)) return String(raw[0] || '').trim();
+  if (raw !== undefined && raw !== null) return String(raw).trim();
+  if (typeof req?.url === 'string' && req.url.includes('?')) {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      return String(parsed.searchParams.get(key) || '').trim();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 /**
  * Send automated booking confirmation WhatsApp template for a confirmed appointment.
+ * GET supports:
+ *   - ?view=template-schema&name=<name>&lang=<lang>&kind=<kind> (doctor-authenticated live Meta schema check)
+ *   - plain GET returns legacy WHATSAPP_TEMPLATES if present, or [] without erroring.
  */
 export async function handleBookingConfirmation(req, res, deps = {}) {
   if (handleCors(req, res)) return;
   if (req.method === 'GET') {
+    const view = getQueryParam(req, 'view');
+    if (view === 'template-schema') {
+      try {
+        const verifyFn = deps.verifyBearerToken || verifyFirebaseBearerToken;
+        const decoded = await verifyFn(req);
+        if (!decoded?.email || !isAuthorizedDoctorEmail(decoded.email)) {
+          return res.status(403).json({ ok: false, error: 'Authorized doctor account required.' });
+        }
+
+        const templateName = getQueryParam(req, 'name');
+        const languageCode = getQueryParam(req, 'lang');
+        const rawKind = getQueryParam(req, 'kind').toLowerCase();
+        const kind = VALID_TEMPLATE_KINDS.has(rawKind) ? rawKind : 'followup';
+
+        if (!templateName) {
+          return res.status(400).json({ ok: false, error: 'Template name is required.' });
+        }
+        if (!languageCode) {
+          return res.status(400).json({ ok: false, error: 'Template language code is required.' });
+        }
+
+        const db = deps.db || getAdminDb();
+        const fetchImpl = deps.fetchImpl || fetch;
+        const result = await getCachedMetaTemplateSchemaWithMeta({
+          db,
+          templateName,
+          languageCode,
+          fetchImpl,
+          forceRefresh: true
+        });
+
+        if (!result.schema || !Array.isArray(result.schema.components)) {
+          return res.status(404).json({
+            ok: false,
+            error: result.error || `Template "${templateName}" (${languageCode}) could not be loaded from Meta.`
+          });
+        }
+
+        const inspected = inspectTemplateSchema(result.schema);
+        const suggestedMap = suggestTemplateParamMap(inspected, kind);
+        return res.status(200).json({
+          ok: true,
+          schema: inspected,
+          suggestedMap,
+          paramOptions: TEMPLATE_PARAM_CATALOG[kind] || []
+        });
+      } catch (err) {
+        const status = err?.statusCode === 401 ? 401 : (err?.statusCode === 403 ? 403 : 500);
+        if (status === 401 || status === 403) {
+          return res.status(status).json({ ok: false, error: err.message || 'Authentication required.' });
+        }
+        return sendError(res, err, 'Could not fetch WhatsApp template schema.');
+      }
+    }
+
     try {
-      const templates = parseWhatsAppTemplates();
+      const rawEnv = String(process.env.WHATSAPP_TEMPLATES || '').trim();
+      const templates = rawEnv ? parseWhatsAppTemplates(rawEnv) : [];
       return res.status(200).json({ ok: true, templates });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err?.message || 'Templates not configured.' });
@@ -81,16 +166,18 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildBookingConfirmationComponents(apt, clinicSettings);
 
     const results = [];
     for (const { templateName, languageCode } of targets) {
-      const result = await sendTemplateMessage({
+      const { result, resolved } = await sendTemplateMessageWithAutoParams({
         to,
         templateName,
         languageCode,
-        components,
-        fetchImpl
+        kind: 'booking',
+        db,
+        fetchImpl,
+        clinicSettings,
+        apt
       });
       results.push({ templateName, languageCode, ...result });
 
@@ -108,7 +195,10 @@ export async function handleBookingConfirmation(req, res, deps = {}) {
             apt,
             clinicSettings,
             languageCode,
-            templateName
+            templateName,
+            bodyText: resolved?.bodyText || null,
+            bodyParamValues: resolved?.bodyParamValues || null,
+            bodyParamMap: resolved?.bodyParamMap || null
           }),
           status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
           messageId: result.messageId || null,

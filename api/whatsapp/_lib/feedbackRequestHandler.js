@@ -1,6 +1,5 @@
 import { getAdminDb, handleCors, sendError } from '../../_lib/passkeyServer.js';
 import {
-  buildFeedbackComponents,
   ensureRxShareToken,
   getClinicSettings,
   getWhatsAppOptOuts,
@@ -10,7 +9,7 @@ import {
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
   resolveTemplateTargets,
-  sendTemplateMessage,
+  sendTemplateMessageWithAutoParams,
   writeWhatsAppLog
 } from './metaClient.js';
 
@@ -77,16 +76,19 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
       clinicSettings,
       apt.preferredLang
     );
-    const components = buildFeedbackComponents(apt, rxShareToken, '', clinicSettings);
 
     const results = [];
     for (const { templateName, languageCode } of targets) {
-      const result = await sendTemplateMessage({
+      const { result, resolved } = await sendTemplateMessageWithAutoParams({
         to,
         templateName,
         languageCode,
-        components,
-        fetchImpl
+        kind: 'feedback',
+        db,
+        fetchImpl,
+        clinicSettings,
+        apt,
+        rxShareToken
       });
       results.push({ templateName, languageCode, ...result });
 
@@ -104,7 +106,10 @@ export async function handleFeedbackRequest(req, res, deps = {}) {
             apt,
             clinicSettings,
             languageCode,
-            templateName
+            templateName,
+            bodyText: resolved?.bodyText || null,
+            bodyParamValues: resolved?.bodyParamValues || null,
+            bodyParamMap: resolved?.bodyParamMap || null
           }),
           status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
           messageId: result.messageId || null,

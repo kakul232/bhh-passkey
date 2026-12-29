@@ -2,14 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import {
+  buildAutoTemplateComponents,
   clearMetaTemplateCache,
   detectAutoOptOutKeyword,
   formatClinicDate,
   formatClinicDateTime,
   formatClinicTime,
+  getCachedMetaTemplateSchemaWithMeta,
+  inspectTemplateSchema,
   normalizeWhatsAppPhone,
   resolveTemplateLogText,
   resolveTemplateTargets,
+  sanitizeTemplateParam,
+  sendTemplateMessageWithAutoParams,
+  suggestTemplateParamMap,
   TEMPLATE_CACHE_COLLECTION,
   TEMPLATE_CACHE_TTL_MS,
   toOutboundLogDocId,
@@ -273,12 +279,12 @@ test('booking-confirmation supports 4-parameter bhh_booking_confirmation_2 in en
     assert.equal(res.body.ok, true);
     assert.equal(capturedBody.template.name, 'bhh_booking_confirmation_2');
     assert.equal(capturedBody.template.language.code, 'en_US');
-    assert.equal(capturedBody.template.components[0].type, 'header');
+    assert.equal(capturedBody.template.components[0].type, 'body');
     assert.deepEqual(
-      capturedBody.template.components[1].parameters.map((p) => p.text),
+      capturedBody.template.components[0].parameters.map((p) => p.text),
       ['Test Patient', '20/12/2026 at 10:00 AM', 'In-Clinic', 'BHH-2026-00099']
     );
-    assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00099/9871229599');
+    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00099/9871229599');
   } finally {
     if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
@@ -701,12 +707,13 @@ test('feedback-request supports feedback_survey_1 in en_US', async () => {
     assert.equal(res.body.ok, true);
     assert.equal(capturedBody.template.name, 'feedback_survey_1');
     assert.equal(capturedBody.template.language.code, 'en_US');
-    assert.equal(capturedBody.template.components[0].type, 'body');
+    assert.equal(capturedBody.template.components[0].type, 'header');
+    assert.equal(capturedBody.template.components[1].type, 'body');
     assert.deepEqual(
-      capturedBody.template.components[0].parameters.map((p) => p.text),
+      capturedBody.template.components[1].parameters.map((p) => p.text),
       ['Test Patient', 'BHH-2026-00111', '22/12/2026 at 10:30 AM']
     );
-    assert.equal(capturedBody.template.components[1].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
+    assert.equal(capturedBody.template.components[2].parameters[0].text, 'BHH-2026-00111^AbCdEf123456');
   } finally {
     if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
     else process.env.WHATSAPP_TEMPLATES = prevTemplates;
@@ -2353,6 +2360,356 @@ test('webhook rejects unsigned, tampered, malformed, and unconfigured POST paylo
   } finally {
     if (prevAppSecret === undefined) delete process.env.META_APP_SECRET;
     else process.env.META_APP_SECRET = prevAppSecret;
+  }
+});
+
+test('buildAutoTemplateComponents matches live Meta schema, honors saved paramMap, sanitizes text, and fails strictly on unmapped placeholders', () => {
+  // 1. Follow-up template with NO header, 4 body params, 1 dynamic URL button (fixes #132018!)
+  const noHeaderSchema = {
+    templateName: 'bhh_appointment_reminder_as',
+    languageCode: 'en',
+    status: 'APPROVED',
+    parameterFormat: 'POSITIONAL',
+    components: [
+      { type: 'BODY', text: 'নমস্কাৰ {{1}}, আপোনাৰ পৰৱৰ্তী ভিজিট {{2}} ({{3}})। ID: {{4}}' },
+      {
+        type: 'BUTTONS',
+        buttons: [
+          { type: 'URL', text: 'Rebook', url: 'https://barmanhomoeohall.in/booking/{{1}}' },
+          { type: 'PHONE_NUMBER', text: 'Call Clinic', phone_number: '+916900712477' }
+        ]
+      }
+    ]
+  };
+  const inspected = inspectTemplateSchema(noHeaderSchema);
+  assert.equal(inspected.header.format, 'NONE');
+  assert.deepEqual(inspected.body.placeholders, ['1', '2', '3', '4']);
+  assert.equal(inspected.buttons.length, 2);
+  assert.equal(inspected.buttons[0].isDynamic, true);
+  assert.equal(inspected.buttons[1].isDynamic, false);
+
+  const suggested = suggestTemplateParamMap(inspected, 'followup');
+  assert.deepEqual(suggested, {
+    header: [],
+    body: ['patientName', 'statusLabel', 'targetDate', 'bookingId'],
+    buttons: { '0': 'followupUrlSuffix' }
+  });
+
+  // Saved custom order + static custom text + newline sanitization
+  const built = buildAutoTemplateComponents({
+    schema: noHeaderSchema,
+    kind: 'followup',
+    paramMap: {
+      header: [],
+      body: ['patientName', 'custom:Barman\nHomoeo     Hall', 'targetDate', 'bookingId'],
+      buttons: { '0': 'followupUrlSuffix' }
+    },
+    context: {
+      apt: { id: 'BHH-65830', patientName: 'Latika\tDas', patientPhone: '918011912300' },
+      statusLabel: 'Due Today',
+      targetDateStr: '2026-12-29',
+      clinicSettings: { dateFormat: 'DD/MM/YYYY' }
+    }
+  });
+  assert.equal(built.components.some((c) => c.type === 'header'), false);
+  assert.equal(built.components.length, 2);
+  assert.deepEqual(
+    built.components[0].parameters.map((p) => p.text),
+    ['Latika Das', 'Barman Homoeo Hall', '29/12/2026', 'BHH-65830']
+  );
+  assert.equal(built.components[1].type, 'button');
+  assert.equal(built.components[1].parameters[0].text, 'followup/BHH-65830');
+
+  // 2. NAMED parameter template support
+  const namedSchema = {
+    templateName: 'bhh_followup_named',
+    languageCode: 'en',
+    status: 'APPROVED',
+    parameterFormat: 'NAMED',
+    components: [
+      { type: 'HEADER', format: 'TEXT', text: 'Hello {{patient_name}}' },
+      { type: 'BODY', text: 'Your follow-up is due on {{due_date}} for {{booking_id}}.' }
+    ]
+  };
+  const namedInspected = inspectTemplateSchema(namedSchema);
+  assert.equal(namedInspected.parameterFormat, 'NAMED');
+  const namedSuggested = suggestTemplateParamMap(namedInspected, 'followup');
+  assert.deepEqual(namedSuggested.body, { due_date: 'targetDate', booking_id: 'bookingId' });
+  const namedBuilt = buildAutoTemplateComponents({
+    schema: namedSchema,
+    kind: 'followup',
+    paramMap: namedSuggested,
+    context: {
+      apt: { id: 'BHH-100', patientName: 'Bipul Kalita' },
+      targetDateStr: '2026-12-30',
+      clinicSettings: { dateFormat: 'DD/MM/YYYY' }
+    }
+  });
+  assert.deepEqual(namedBuilt.components[0].parameters, [
+    { type: 'text', parameter_name: 'patient_name', text: 'Bipul Kalita' }
+  ]);
+  assert.deepEqual(namedBuilt.components[1].parameters, [
+    { type: 'text', parameter_name: 'due_date', text: '30/12/2026' },
+    { type: 'text', parameter_name: 'booking_id', text: 'BHH-100' }
+  ]);
+
+  // 3. OTP template with COPY_CODE button
+  const otpSchema = {
+    templateName: 'bhh_otp',
+    languageCode: 'en_US',
+    status: 'APPROVED',
+    components: [
+      { type: 'BODY', text: 'Your OTP is {{1}} for {{2}}.' },
+      { type: 'BUTTONS', buttons: [{ type: 'COPY_CODE', text: 'Copy Code' }] }
+    ]
+  };
+  const otpBuilt = buildAutoTemplateComponents({
+    schema: otpSchema,
+    kind: 'otp',
+    context: { otp: '482910', purpose: 'Login' }
+  });
+  assert.equal(otpBuilt.components[1].sub_type, 'copy_code');
+  assert.deepEqual(otpBuilt.components[1].parameters, [
+    { type: 'coupon_code', coupon_code: '482910' }
+  ]);
+
+  // 4. Strict failure on unmapped 5th body placeholder (never sends '-')
+  const fiveParamSchema = {
+    templateName: 'bhh_5_params',
+    languageCode: 'en',
+    components: [{ type: 'BODY', text: '{{1}} {{2}} {{3}} {{4}} {{5}}' }]
+  };
+  assert.throws(
+    () => buildAutoTemplateComponents({
+      schema: fiveParamSchema,
+      kind: 'followup',
+      context: {
+        apt: { id: 'BHH-1', patientName: 'Test' },
+        statusLabel: 'Due Today',
+        targetDateStr: '2026-12-29'
+      }
+    }),
+    /body \{\{5\}\}, which has no mapped parameter/
+  );
+
+  // 5. Strict failure on unsupported header format (VIDEO)
+  assert.throws(
+    () => buildAutoTemplateComponents({
+      schema: {
+        templateName: 'bad_video_tpl',
+        languageCode: 'en',
+        components: [
+          { type: 'HEADER', format: 'VIDEO' },
+          { type: 'BODY', text: 'Hi {{1}}' }
+        ]
+      },
+      kind: 'booking',
+      context: { apt: { id: 'BHH-1', patientName: 'Test' } }
+    }),
+    /unsupported header format "VIDEO"/
+  );
+
+  // 6. Sanitizer helper
+  assert.equal(sanitizeTemplateParam('  Hello\r\nworld\t\tfoo     bar  '), 'Hello world foo bar');
+});
+
+test('getCachedMetaTemplateSchemaWithMeta refreshes legacy body-only cache docs and sendTemplateMessageWithAutoParams retries once on #132018', async () => {
+  clearMetaTemplateCache();
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevPhone = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  delete process.env.WHATSAPP_TEMPLATES;
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = 'waba-123';
+  process.env.WHATSAPP_PHONE_NUMBER_ID = 'phone-123';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'token-123';
+
+  try {
+    const db = createMockDb({
+      [TEMPLATE_CACHE_COLLECTION]: {
+        'bhh_appointment_reminder_as__en': {
+          templateName: 'bhh_appointment_reminder_as',
+          languageCode: 'en',
+          bodyText: 'Old body {{1}}',
+          fetchedAtMs: Date.now()
+          // intentionally no `components` field (legacy cache doc!)
+        }
+      }
+    });
+
+    let schemaFetches = 0;
+    let sendCalls = 0;
+    const sentPayloads = [];
+    const fetchImpl = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/message_templates')) {
+        schemaFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              data: [
+                {
+                  name: 'bhh_appointment_reminder_as',
+                  language: 'en',
+                  status: 'APPROVED',
+                  parameter_format: 'POSITIONAL',
+                  components: schemaFetches === 1
+                    ? [{ type: 'BODY', text: 'Hi {{1}}, {{2}} on {{3}} ({{4}})' }]
+                    : [{ type: 'BODY', text: 'Hi {{1}}, {{2}}' }]
+                }
+              ]
+            };
+          }
+        };
+      }
+      if (u.endsWith('/messages')) {
+        sendCalls += 1;
+        sentPayloads.push(JSON.parse(opts.body));
+        if (sendCalls === 1) {
+          return {
+            ok: false,
+            status: 400,
+            async json() {
+              return { error: { code: 132018, message: 'Parameter mismatch' } };
+            }
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { messages: [{ id: 'wamid.retry.ok' }] };
+          }
+        };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    };
+
+    // Legacy body-only cache doc must trigger a fresh Meta fetch
+    const firstLookup = await getCachedMetaTemplateSchemaWithMeta({
+      db,
+      templateName: 'bhh_appointment_reminder_as',
+      languageCode: 'en',
+      fetchImpl
+    });
+    assert.equal(schemaFetches, 1);
+    assert.equal(firstLookup.fromCache, false);
+    assert.equal(Array.isArray(firstLookup.schema?.components), true);
+
+    // Next send uses cached schema, gets #132018, refreshes once, and succeeds with 2 params
+    const { result, resolved } = await sendTemplateMessageWithAutoParams({
+      to: '918011912300',
+      templateName: 'bhh_appointment_reminder_as',
+      languageCode: 'en',
+      kind: 'followup',
+      db,
+      fetchImpl,
+      clinicSettings: { dateFormat: 'DD/MM/YYYY' },
+      apt: { id: 'BHH-65830', patientName: 'Latika Das' },
+      statusLabel: 'Due Today',
+      targetDateStr: '2026-12-29'
+    });
+    assert.equal(schemaFetches, 2);
+    assert.equal(sendCalls, 2);
+    assert.equal(result.ok, true);
+    assert.equal(sentPayloads[0].template.components[0].parameters.length, 4);
+    assert.equal(sentPayloads[1].template.components[0].parameters.length, 2);
+    assert.equal(resolved.mode, 'auto');
+  } finally {
+    clearMetaTemplateCache();
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevPhone === undefined) delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+    else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhone;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+  }
+});
+
+test('GET /api/whatsapp/booking-confirmation works without WHATSAPP_TEMPLATES and ?view=template-schema enforces doctor auth', async () => {
+  clearMetaTemplateCache();
+  const prevTemplates = process.env.WHATSAPP_TEMPLATES;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevDr = process.env.DR_EMAIL_ID;
+  delete process.env.WHATSAPP_TEMPLATES;
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = 'waba-123';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'token-123';
+  process.env.DR_EMAIL_ID = "['dr.barmanhomeohall@gmail.com']";
+
+  try {
+    // Plain GET returns 200 with [] when WHATSAPP_TEMPLATES is unset
+    const plainRes = createMockRes();
+    await handleBookingConfirmation({ method: 'GET', headers: {}, query: {} }, plainRes, {});
+    assert.equal(plainRes.statusCode, 200);
+    assert.equal(plainRes.body.ok, true);
+    assert.deepEqual(plainRes.body.templates, []);
+
+    // Non-doctor caller rejected with 403
+    const forbiddenRes = createMockRes();
+    await handleBookingConfirmation(
+      {
+        method: 'GET',
+        headers: {},
+        query: { view: 'template-schema', name: 'bhh_appointment_reminder_as', lang: 'en', kind: 'followup' }
+      },
+      forbiddenRes,
+      { verifyBearerToken: async () => ({ email: 'patient@example.com' }) }
+    );
+    assert.equal(forbiddenRes.statusCode, 403);
+
+    // Authorized doctor gets inspected schema + suggestedMap + paramOptions
+    const okRes = createMockRes();
+    const db = createMockDb();
+    await handleBookingConfirmation(
+      {
+        method: 'GET',
+        headers: {},
+        query: { view: 'template-schema', name: 'bhh_appointment_reminder_as', lang: 'en', kind: 'followup' }
+      },
+      okRes,
+      {
+        db,
+        verifyBearerToken: async () => ({ email: 'dr.barmanhomeohall@gmail.com' }),
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              data: [
+                {
+                  name: 'bhh_appointment_reminder_as',
+                  language: 'en',
+                  status: 'APPROVED',
+                  components: [
+                    { type: 'BODY', text: 'Hi {{1}}, status {{2}}, date {{3}}, id {{4}}' }
+                  ]
+                }
+              ]
+            };
+          }
+        })
+      }
+    );
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.ok, true);
+    assert.equal(okRes.body.schema.status, 'APPROVED');
+    assert.deepEqual(okRes.body.suggestedMap.body, ['patientName', 'statusLabel', 'targetDate', 'bookingId']);
+    assert.ok(Array.isArray(okRes.body.paramOptions) && okRes.body.paramOptions.length > 0);
+  } finally {
+    clearMetaTemplateCache();
+    if (prevTemplates === undefined) delete process.env.WHATSAPP_TEMPLATES;
+    else process.env.WHATSAPP_TEMPLATES = prevTemplates;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevDr === undefined) delete process.env.DR_EMAIL_ID;
+    else process.env.DR_EMAIL_ID = prevDr;
   }
 });
 

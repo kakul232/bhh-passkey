@@ -82,31 +82,46 @@ function matchesLangFamily(code, pref) {
 
 /**
  * Resolve Meta template target(s) [{ templateName, languageCode }] from Clinic Settings overrides
- * (`whatsappSelectedTemplates` + `whatsappSelectedTemplateLangs`) with WHATSAPP_TEMPLATES fallback.
+ * (`whatsappSelectedTemplates` + `whatsappSelectedTemplateLangs`) with optional legacy WHATSAPP_TEMPLATES fallback.
  */
 export function resolveTemplateTargets(type, clinicSettings = {}, patientPreferredLang = '') {
   const targetType = String(type || '').trim().toLowerCase();
 
-  // Respect explicit doctor-selected template name + Meta language code from Clinic Settings
-  // (works even if the template is not listed in or differs from WHATSAPP_TEMPLATES env var).
+  // Primary source of truth: doctor-configured template name + Meta language code in Clinic Settings
   const selectedTemplate = String(clinicSettings?.whatsappSelectedTemplates?.[targetType] || '').trim();
   const selectedLang = String(clinicSettings?.whatsappSelectedTemplateLangs?.[targetType] || '').trim();
   if (selectedTemplate && selectedTemplate !== 'auto' && selectedLang) {
     return [{ templateName: selectedTemplate, languageCode: selectedLang }];
   }
 
-  const entries = parseWhatsAppTemplates().filter((e) => e.type === targetType);
-
-  if (entries.length === 0) {
-    throw new Error(`No WhatsApp template configured in WHATSAPP_TEMPLATES for type "${targetType}".`);
-  }
-
-  // Respect explicit doctor-selected template name override from Doctor Config (strictly 1 template)
-  if (selectedTemplate && selectedTemplate !== 'auto') {
+  if (selectedTemplate && selectedTemplate !== 'auto' && !selectedLang) {
+    // Allow legacy lookup if template exists in WHATSAPP_TEMPLATES; otherwise require language code
+    const rawEnv = String(process.env.WHATSAPP_TEMPLATES || '').trim();
+    if (!rawEnv) {
+      throw new Error(
+        `Selected WhatsApp template "${selectedTemplate}" for "${targetType}" requires a Meta language code in Clinic Settings.`
+      );
+    }
+    const entries = parseWhatsAppTemplates(rawEnv).filter((e) => e.type === targetType);
     const matchedOverride = entries.find((e) => e.templateName === selectedTemplate);
     if (matchedOverride) return [matchedOverride];
     throw new Error(
-      `Selected WhatsApp template "${selectedTemplate}" for "${targetType}" requires a Meta language code in Clinic Settings (or must exist in WHATSAPP_TEMPLATES).`
+      `Selected WhatsApp template "${selectedTemplate}" for "${targetType}" requires a Meta language code in Clinic Settings.`
+    );
+  }
+
+  const rawEnv = String(process.env.WHATSAPP_TEMPLATES || '').trim();
+  if (!rawEnv) {
+    throw new Error(
+      `No WhatsApp template configured for "${targetType}". Enter template name and language in Clinic Settings.`
+    );
+  }
+
+  const entries = parseWhatsAppTemplates(rawEnv).filter((e) => e.type === targetType);
+
+  if (entries.length === 0) {
+    throw new Error(
+      `No WhatsApp template configured for "${targetType}". Enter template name and language in Clinic Settings.`
     );
   }
 
@@ -858,10 +873,749 @@ async function resolveWabaId({ accessToken, graphVersion, fetchImpl = fetch, now
   }
 }
 
+export const DEFAULT_CLINIC_NAME = 'Barman Homoeo Hall';
+const CUSTOM_PARAM_PREFIX = 'custom:';
+const IMAGE_DEFAULT_KEY = 'image:default';
+const UNSUPPORTED_HEADER_FORMATS = new Set(['VIDEO', 'DOCUMENT', 'LOCATION']);
+
+export const TEMPLATE_PARAM_CATALOG = {
+  booking: [
+    { key: 'patientName', label: 'Patient Name', sample: 'Latika Das', scope: 'text' },
+    { key: 'dateAndTime', label: 'Date & Time', sample: '29/12/2026 at 10:00 AM', scope: 'text' },
+    { key: 'date', label: 'Visit Date', sample: '29/12/2026', scope: 'text' },
+    { key: 'time', label: 'Time Slot', sample: '10:00 AM', scope: 'text' },
+    { key: 'visitType', label: 'Visit Type', sample: 'In-Clinic Consultation', scope: 'text' },
+    { key: 'bookingId', label: 'Booking ID', sample: 'BHH-65830', scope: 'text' },
+    { key: 'doctorName', label: 'Doctor Name', sample: DEFAULT_DOCTOR_NAME, scope: 'text' },
+    { key: 'clinicName', label: 'Clinic Name', sample: DEFAULT_CLINIC_NAME, scope: 'text' },
+    { key: 'patientPhone', label: 'Patient Phone', sample: '918011912300', scope: 'text' },
+    { key: 'bookingPassUrlSuffix', label: 'Pass URL (bookingId/phone10)', sample: 'BHH-65830/8011912300', scope: 'button' }
+  ],
+  feedback: [
+    { key: 'patientName', label: 'Patient Name', sample: 'Latika Das', scope: 'text' },
+    { key: 'bookingId', label: 'Booking ID', sample: 'BHH-65830', scope: 'text' },
+    { key: 'visitDateTime', label: 'Visit Date & Time', sample: '29/12/2026 at 10:00 AM', scope: 'text' },
+    { key: 'date', label: 'Visit Date', sample: '29/12/2026', scope: 'text' },
+    { key: 'time', label: 'Time Slot', sample: '10:00 AM', scope: 'text' },
+    { key: 'doctorName', label: 'Doctor Name', sample: DEFAULT_DOCTOR_NAME, scope: 'text' },
+    { key: 'clinicName', label: 'Clinic Name', sample: DEFAULT_CLINIC_NAME, scope: 'text' },
+    { key: 'feedbackUrlSuffix', label: 'Feedback URL (bookingId^rxToken)', sample: 'BHH-65830^AbCdEf123456', scope: 'button' }
+  ],
+  followup: [
+    { key: 'patientName', label: 'Patient Name', sample: 'Latika Das', scope: 'text' },
+    { key: 'statusLabel', label: 'Due / Overdue Label', sample: 'Due Today', scope: 'text' },
+    { key: 'targetDate', label: 'Follow-up Due Date', sample: '29/12/2026', scope: 'text' },
+    { key: 'bookingId', label: 'Booking ID', sample: 'BHH-65830', scope: 'text' },
+    { key: 'lastVisitDate', label: 'Last Visit Date', sample: '22/12/2026', scope: 'text' },
+    { key: 'doctorName', label: 'Doctor Name', sample: DEFAULT_DOCTOR_NAME, scope: 'text' },
+    { key: 'clinicName', label: 'Clinic Name', sample: DEFAULT_CLINIC_NAME, scope: 'text' },
+    { key: 'followupUrlSuffix', label: 'Rebook URL (followup/bookingId)', sample: 'followup/BHH-65830', scope: 'button' },
+    { key: 'followupBookingIdOnly', label: 'Booking ID (for /followup/{{1}})', sample: 'BHH-65830', scope: 'button' },
+    { key: 'feedbackUrlSuffix', label: 'Feedback URL (bookingId^rxToken)', sample: 'BHH-65830^AbCdEf123456', scope: 'button' }
+  ],
+  otp: [
+    { key: 'otpCode', label: 'OTP Code', sample: '482910', scope: 'both' },
+    { key: 'purpose', label: 'Purpose (e.g. Login)', sample: 'Login', scope: 'text' },
+    { key: 'clinicName', label: 'Clinic Name', sample: DEFAULT_CLINIC_NAME, scope: 'text' }
+  ]
+};
+
+const DEFAULT_BODY_ORDER = {
+  booking: ['patientName', 'dateAndTime', 'visitType', 'bookingId'],
+  feedback: ['patientName', 'bookingId', 'visitDateTime'],
+  followup: ['patientName', 'statusLabel', 'targetDate', 'bookingId'],
+  otp: ['otpCode', 'purpose']
+};
+
+const NAMED_HINT_RULES = [
+  { re: /patient.*name|full.*name|^name$/i, key: 'patientName' },
+  { re: /doctor/i, key: 'doctorName' },
+  { re: /clinic/i, key: 'clinicName' },
+  { re: /booking.*id|appointment.*id|^id$|ref/i, key: 'bookingId' },
+  { re: /phone|mobile|contact/i, key: 'patientPhone' },
+  { re: /visit.*type|consult.*type|^type$/i, key: 'visitType' },
+  { re: /status|overdue|due.*label|reminder/i, key: 'statusLabel' },
+  { re: /last.*visit/i, key: 'lastVisitDate' },
+  { re: /due.*date|target.*date|follow.*date|next.*date/i, key: 'targetDate' },
+  { re: /date.*time|slot.*time|when/i, keyByKind: { feedback: 'visitDateTime', booking: 'dateAndTime' } },
+  { re: /date/i, keyByKind: { followup: 'targetDate', booking: 'date', feedback: 'date' } },
+  { re: /time|slot/i, key: 'time' },
+  { re: /otp|code|pin/i, key: 'otpCode' },
+  { re: /purpose|action/i, key: 'purpose' }
+];
+
+function createTemplateMappingError(message) {
+  const err = new Error(message);
+  err.code = 'TEMPLATE_MAPPING_ERROR';
+  err.statusCode = 400;
+  return err;
+}
+
 /**
- * Fetch a WhatsApp message template BODY text directly from Meta Graph API.
+ * Sanitize a single Meta template text parameter.
+ * Meta rejects newlines, tabs, and 4+ consecutive spaces with error #132018.
  */
-async function fetchMetaTemplateBody({
+export function sanitizeTemplateParam(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/ {4,}/g, ' ')
+    .trim();
+}
+
+function getDefaultHeaderImageUrl(kind) {
+  if (kind === 'booking') {
+    return (
+      process.env.WHATSAPP_BOOKING_HEADER_IMAGE_URL ||
+      process.env.WHATSAPP_HEADER_IMAGE_URL ||
+      'https://barmanhomoeohall.in/whatsapp/booking-confirmation.jpg'
+    ).trim();
+  }
+  if (kind === 'feedback') {
+    return (
+      process.env.WHATSAPP_FEEDBACK_HEADER_IMAGE_URL ||
+      process.env.WHATSAPP_HEADER_IMAGE_URL ||
+      'https://barmanhomoeohall.in/whatsapp/feedback-request.jpg'
+    ).trim();
+  }
+  if (kind === 'followup') {
+    return (
+      process.env.WHATSAPP_FOLLOWUP_HEADER_IMAGE_URL ||
+      'https://barmanhomoeohall.in/whatsapp/followup-reminder.jpg'
+    ).trim();
+  }
+  return (process.env.WHATSAPP_HEADER_IMAGE_URL || '').trim();
+}
+
+/**
+ * Extract placeholder tokens from a template text block.
+ * Supports both POSITIONAL ({{1}}, {{2}}) and NAMED ({{patient_name}}) Meta templates.
+ */
+export function extractTemplatePlaceholders(text, parameterFormat = 'POSITIONAL') {
+  const str = String(text || '');
+  if (!str) return { format: String(parameterFormat || 'POSITIONAL').toUpperCase(), placeholders: [] };
+
+  const declaredNamed = String(parameterFormat || '').toUpperCase() === 'NAMED';
+  const namedMatches = Array.from(str.matchAll(/\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}/g));
+  if (declaredNamed || namedMatches.length > 0) {
+    const seen = new Set();
+    const placeholders = [];
+    for (const m of namedMatches) {
+      const token = m[1];
+      if (!seen.has(token)) {
+        seen.add(token);
+        placeholders.push(token);
+      }
+    }
+    return { format: 'NAMED', placeholders };
+  }
+
+  const numMatches = Array.from(str.matchAll(/\{\{(\d+)\}\}/g))
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isInteger(n) && n >= 1);
+  if (numMatches.length === 0) {
+    return { format: 'POSITIONAL', placeholders: [] };
+  }
+  const maxIdx = Math.max(...numMatches);
+  const placeholders = [];
+  for (let i = 1; i <= maxIdx; i += 1) {
+    placeholders.push(String(i));
+  }
+  return { format: 'POSITIONAL', placeholders };
+}
+
+/**
+ * Inspect a Meta template schema into a normalized structure for both
+ * backend auto-generation and the Doctor Config UI.
+ */
+export function inspectTemplateSchema(schema = {}) {
+  const rawComponents = Array.isArray(schema.components) ? schema.components : [];
+  const declaredFormat = String(schema.parameterFormat || schema.parameter_format || 'POSITIONAL').toUpperCase();
+
+  const headerComp = rawComponents.find((c) => String(c?.type || '').toUpperCase() === 'HEADER') || null;
+  const bodyComp = rawComponents.find((c) => String(c?.type || '').toUpperCase() === 'BODY') || null;
+  const footerComp = rawComponents.find((c) => String(c?.type || '').toUpperCase() === 'FOOTER') || null;
+  const buttonsComp = rawComponents.find((c) => String(c?.type || '').toUpperCase() === 'BUTTONS') || null;
+
+  const headerFormat = headerComp ? String(headerComp.format || 'TEXT').toUpperCase() : 'NONE';
+  const headerText = headerComp && headerFormat === 'TEXT' ? String(headerComp.text || '') : '';
+  const headerExtracted = extractTemplatePlaceholders(headerText, declaredFormat);
+  const headerUnsupported = UNSUPPORTED_HEADER_FORMATS.has(headerFormat);
+
+  const bodyText = bodyComp && typeof bodyComp.text === 'string'
+    ? bodyComp.text
+    : (typeof schema.bodyText === 'string' ? schema.bodyText : '');
+  const bodyExtracted = extractTemplatePlaceholders(bodyText, declaredFormat);
+
+  const footerText = footerComp && typeof footerComp.text === 'string' ? footerComp.text : '';
+
+  const rawButtons = Array.isArray(buttonsComp?.buttons) ? buttonsComp.buttons : [];
+  const buttons = rawButtons.map((btn, idx) => {
+    const type = String(btn?.type || '').toUpperCase();
+    const url = typeof btn?.url === 'string' ? btn.url : '';
+    const isDynamicUrl = type === 'URL' && /\{\{[^}]+\}\}/.test(url);
+    const isCopyCode = type === 'COPY_CODE';
+    return {
+      index: String(idx),
+      type,
+      text: String(btn?.text || ''),
+      url,
+      isDynamic: isDynamicUrl || isCopyCode,
+      subType: isDynamicUrl ? 'url' : (isCopyCode ? 'copy_code' : null)
+    };
+  });
+
+  const warnings = [];
+  const status = schema.status ? String(schema.status).toUpperCase() : null;
+  if (status && status !== 'APPROVED') {
+    warnings.push(`Template status on Meta is "${status}". Meta only delivers APPROVED templates.`);
+  }
+  if (headerUnsupported) {
+    warnings.push(`Header format "${headerFormat}" is not supported yet. Use a template with no header, text header, or image header.`);
+  }
+
+  return {
+    templateName: String(schema.templateName || schema.name || '').trim(),
+    languageCode: String(schema.languageCode || schema.language || '').trim(),
+    metaLanguage: schema.metaLanguage || schema.language || null,
+    status,
+    parameterFormat: bodyExtracted.format,
+    header: {
+      format: headerFormat,
+      text: headerText,
+      placeholders: headerExtracted.placeholders,
+      unsupported: headerUnsupported
+    },
+    body: {
+      text: bodyText,
+      parameterFormat: bodyExtracted.format,
+      placeholders: bodyExtracted.placeholders
+    },
+    footer: {
+      text: footerText
+    },
+    buttons,
+    warnings
+  };
+}
+
+function findSuggestedKeyByHint(token, kind) {
+  const allowed = new Set((TEMPLATE_PARAM_CATALOG[kind] || []).map((o) => o.key));
+  const cleaned = String(token || '').trim();
+  if (!cleaned) return '';
+
+  for (const rule of NAMED_HINT_RULES) {
+    if (!rule.re.test(cleaned)) continue;
+    const candidate = rule.keyByKind?.[kind] || rule.key;
+    if (candidate && allowed.has(candidate)) return candidate;
+  }
+  return '';
+}
+
+/**
+ * Produce smart pre-filled parameter mapping suggestions for a template schema & kind.
+ */
+export function suggestTemplateParamMap(inspected, kind) {
+  const k = String(kind || '').trim().toLowerCase();
+  const defaults = DEFAULT_BODY_ORDER[k] || [];
+  const allowed = new Set((TEMPLATE_PARAM_CATALOG[k] || []).map((o) => o.key));
+
+  // Header
+  let header = [];
+  if (inspected?.header?.format === 'IMAGE') {
+    header = [IMAGE_DEFAULT_KEY];
+  } else if (inspected?.header?.format === 'TEXT' && inspected.header.placeholders.length > 0) {
+    header = inspected.header.placeholders.map((ph, idx) => {
+      if (inspected.body?.parameterFormat === 'NAMED' || !/^\d+$/.test(ph)) {
+        return findSuggestedKeyByHint(ph, k);
+      }
+      return defaults[idx] && allowed.has(defaults[idx]) ? defaults[idx] : '';
+    });
+  }
+
+  // Body
+  let body;
+  const bodyPlaceholders = inspected?.body?.placeholders || [];
+  if (inspected?.body?.parameterFormat === 'NAMED') {
+    body = {};
+    for (const ph of bodyPlaceholders) {
+      body[ph] = findSuggestedKeyByHint(ph, k);
+    }
+  } else {
+    body = bodyPlaceholders.map((_, idx) => (defaults[idx] && allowed.has(defaults[idx]) ? defaults[idx] : ''));
+  }
+
+  // Buttons (dynamic URL / COPY_CODE only)
+  const buttons = {};
+  for (const btn of inspected?.buttons || []) {
+    if (!btn.isDynamic) continue;
+    if (btn.subType === 'copy_code') {
+      buttons[btn.index] = allowed.has('otpCode') ? 'otpCode' : '';
+      continue;
+    }
+    if (btn.subType === 'url') {
+      const urlLower = String(btn.url || '').toLowerCase();
+      if (k === 'otp' && allowed.has('otpCode')) {
+        buttons[btn.index] = 'otpCode';
+      } else if (urlLower.includes('/feedback') && allowed.has('feedbackUrlSuffix')) {
+        buttons[btn.index] = 'feedbackUrlSuffix';
+      } else if (k === 'followup' && /\/followup\/\{\{[^}]+\}\}/i.test(btn.url) && allowed.has('followupBookingIdOnly')) {
+        buttons[btn.index] = 'followupBookingIdOnly';
+      } else if (k === 'followup' && allowed.has('followupUrlSuffix')) {
+        buttons[btn.index] = 'followupUrlSuffix';
+      } else if (k === 'feedback' && allowed.has('feedbackUrlSuffix')) {
+        buttons[btn.index] = 'feedbackUrlSuffix';
+      } else if (k === 'booking' && allowed.has('bookingPassUrlSuffix')) {
+        buttons[btn.index] = 'bookingPassUrlSuffix';
+      } else {
+        buttons[btn.index] = '';
+      }
+    }
+  }
+
+  return { header, body, buttons };
+}
+
+/**
+ * Resolve all available clinic/appointment field values for a template kind.
+ */
+export function resolveTemplateParamValues({
+  kind,
+  apt = {},
+  clinicSettings = {},
+  statusLabel = '',
+  targetDateStr = '',
+  rxShareToken = '',
+  otp = '',
+  purpose = 'Login'
+} = {}) {
+  const bookingId = String(apt.id || '').trim();
+  const phone10 = normalizeWhatsAppPhone(apt.patientPhone).slice(-10);
+  const formattedDate = formatClinicDate(apt.date, clinicSettings);
+  const formattedTime = formatClinicTime(apt.timeSlot, clinicSettings);
+  const dateAndTime = formatClinicDateTime(apt.date, apt.timeSlot, clinicSettings);
+  const token = String(rxShareToken || apt.rxShareToken || '').trim();
+
+  const clinicName = String(clinicSettings?.clinicName || DEFAULT_CLINIC_NAME).trim();
+  const doctorName = String(apt.doctorName || clinicSettings?.doctorName || DEFAULT_DOCTOR_NAME).trim();
+
+  const common = {
+    patientName: String(apt.patientName || 'Patient').trim(),
+    bookingId,
+    doctorName,
+    clinicName,
+    patientPhone: normalizeWhatsAppPhone(apt.patientPhone)
+  };
+
+  if (kind === 'booking') {
+    return {
+      ...common,
+      dateAndTime: dateAndTime || 'Scheduled Slot',
+      date: formattedDate,
+      time: formattedTime,
+      visitType: formatVisitType(apt),
+      bookingPassUrlSuffix: phone10.length === 10
+        ? `${encodeURIComponent(bookingId)}/${encodeURIComponent(phone10)}`
+        : encodeURIComponent(bookingId)
+    };
+  }
+
+  if (kind === 'feedback') {
+    return {
+      ...common,
+      visitDateTime: dateAndTime || 'your recent visit',
+      date: formattedDate,
+      time: formattedTime,
+      feedbackUrlSuffix: token
+        ? `${encodeURIComponent(bookingId)}^${encodeURIComponent(token)}`
+        : ''
+    };
+  }
+
+  if (kind === 'followup') {
+    return {
+      ...common,
+      statusLabel: String(statusLabel || '').trim(),
+      targetDate: formatClinicDate(targetDateStr, clinicSettings),
+      lastVisitDate: formattedDate,
+      followupUrlSuffix: `followup/${encodeURIComponent(bookingId)}`,
+      followupBookingIdOnly: encodeURIComponent(bookingId),
+      feedbackUrlSuffix: token
+        ? `${encodeURIComponent(bookingId)}^${encodeURIComponent(token)}`
+        : ''
+    };
+  }
+
+  if (kind === 'otp') {
+    return {
+      clinicName,
+      otpCode: String(otp || '').trim(),
+      purpose: String(purpose || 'Login').trim()
+    };
+  }
+
+  return common;
+}
+
+function resolveMappedSingleValue(mappingKey, values, { templateName, slotLabel }) {
+  const rawKey = String(mappingKey || '').trim();
+  if (!rawKey) {
+    throw createTemplateMappingError(
+      `Template "${templateName}" requires ${slotLabel}, which has no mapped parameter in Clinic Settings.`
+    );
+  }
+
+  if (rawKey.startsWith(CUSTOM_PARAM_PREFIX)) {
+    const customText = sanitizeTemplateParam(rawKey.slice(CUSTOM_PARAM_PREFIX.length));
+    if (!customText) {
+      throw createTemplateMappingError(
+        `Template "${templateName}" has an empty custom text mapping for ${slotLabel}.`
+      );
+    }
+    return customText;
+  }
+
+  if (!(rawKey in values)) {
+    throw createTemplateMappingError(
+      `Template "${templateName}" maps ${slotLabel} to unknown parameter "${rawKey}".`
+    );
+  }
+
+  const sanitized = sanitizeTemplateParam(values[rawKey]);
+  if (!sanitized) {
+    throw createTemplateMappingError(
+      `Template "${templateName}" resolved an empty value for ${slotLabel} (mapped to "${rawKey}").`
+    );
+  }
+
+  return sanitized;
+}
+
+/**
+ * Build exact Meta API `components` from a live Meta template schema + saved parameter map.
+ * Strictly fails with TEMPLATE_MAPPING_ERROR if any required placeholder is unmapped,
+ * unknown, empty, or uses an unsupported header format.
+ */
+export function buildAutoTemplateComponents({
+  schema,
+  kind,
+  paramMap = null,
+  context = {}
+} = {}) {
+  const inspected = inspectTemplateSchema(schema);
+  const templateName = inspected.templateName || kind || 'unknown_template';
+  if (inspected.header.unsupported) {
+    throw createTemplateMappingError(
+      `Template "${templateName}" uses unsupported header format "${inspected.header.format}".`
+    );
+  }
+
+  const hasSavedMap = paramMap && typeof paramMap === 'object';
+  const suggested = suggestTemplateParamMap(inspected, kind);
+  const values = resolveTemplateParamValues({ kind, ...context });
+  const components = [];
+
+  // 1. HEADER
+  if (inspected.header.format === 'IMAGE') {
+    const headerKey = hasSavedMap && Array.isArray(paramMap.header) && paramMap.header.length > 0
+      ? String(paramMap.header[0] || '').trim()
+      : (suggested.header[0] || IMAGE_DEFAULT_KEY);
+    let imageUrl = '';
+    if (!headerKey || headerKey === IMAGE_DEFAULT_KEY) {
+      imageUrl = headerKey ? getDefaultHeaderImageUrl(kind) : '';
+    } else if (headerKey.startsWith(CUSTOM_PARAM_PREFIX)) {
+      imageUrl = headerKey.slice(CUSTOM_PARAM_PREFIX.length).trim();
+    } else if (/^https?:\/\//i.test(headerKey)) {
+      imageUrl = headerKey;
+    } else {
+      throw createTemplateMappingError(
+        `Template "${templateName}" header image has invalid mapping "${headerKey}".`
+      );
+    }
+    if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
+      throw createTemplateMappingError(
+        `Template "${templateName}" requires a valid header image URL.`
+      );
+    }
+    components.push({
+      type: 'header',
+      parameters: [{ type: 'image', image: { link: imageUrl } }]
+    });
+  } else if (inspected.header.format === 'TEXT' && inspected.header.placeholders.length > 0) {
+    const headerMap = hasSavedMap && Array.isArray(paramMap.header)
+      ? paramMap.header
+      : suggested.header;
+    const headerParams = inspected.header.placeholders.map((ph, idx) => {
+      const mappingKey = headerMap[idx];
+      const text = resolveMappedSingleValue(mappingKey, values, {
+        templateName,
+        slotLabel: `header {{${ph}}}`
+      });
+      return inspected.parameterFormat === 'NAMED' && !/^\d+$/.test(ph)
+        ? { type: 'text', parameter_name: ph, text }
+        : { type: 'text', text };
+    });
+    components.push({ type: 'header', parameters: headerParams });
+  }
+
+  // 2. BODY
+  const bodyPlaceholders = inspected.body.placeholders;
+  const bodyParamValues = [];
+  const bodyParamMap = {};
+  if (bodyPlaceholders.length > 0) {
+    const isNamed = inspected.body.parameterFormat === 'NAMED';
+    const bodyParams = bodyPlaceholders.map((ph, idx) => {
+      let mappingKey = '';
+      if (hasSavedMap && paramMap.body !== undefined) {
+        if (isNamed && paramMap.body && !Array.isArray(paramMap.body)) {
+          mappingKey = paramMap.body[ph];
+        } else if (!isNamed && Array.isArray(paramMap.body)) {
+          mappingKey = paramMap.body[idx];
+        }
+      } else {
+        mappingKey = isNamed ? suggested.body[ph] : suggested.body[idx];
+      }
+      const text = resolveMappedSingleValue(mappingKey, values, {
+        templateName,
+        slotLabel: `body {{${ph}}}`
+      });
+      bodyParamValues.push(text);
+      bodyParamMap[ph] = text;
+      return isNamed
+        ? { type: 'text', parameter_name: ph, text }
+        : { type: 'text', text };
+    });
+    components.push({ type: 'body', parameters: bodyParams });
+  }
+
+  // 3. BUTTONS (only dynamic URL & COPY_CODE buttons require runtime parameters)
+  for (const btn of inspected.buttons) {
+    if (!btn.isDynamic) continue;
+    const savedBtnKey = hasSavedMap && paramMap.buttons && typeof paramMap.buttons === 'object'
+      ? paramMap.buttons[btn.index]
+      : undefined;
+    const mappingKey = savedBtnKey !== undefined ? savedBtnKey : suggested.buttons[btn.index];
+    const resolvedBtnVal = resolveMappedSingleValue(mappingKey, values, {
+      templateName,
+      slotLabel: `button[${btn.index}]`
+    });
+    if (btn.subType === 'copy_code') {
+      components.push({
+        type: 'button',
+        sub_type: 'copy_code',
+        index: btn.index,
+        parameters: [{ type: 'coupon_code', coupon_code: resolvedBtnVal }]
+      });
+    } else if (btn.subType === 'url') {
+      components.push({
+        type: 'button',
+        sub_type: 'url',
+        index: btn.index,
+        parameters: [{ type: 'text', text: resolvedBtnVal }]
+      });
+    }
+  }
+
+  return {
+    components,
+    bodyText: inspected.body.text,
+    bodyParamValues,
+    bodyParamMap
+  };
+}
+
+function buildLegacyFallbackComponents(kind, context = {}, templateName = '') {
+  const { apt = {}, clinicSettings = {}, statusLabel = '', targetDateStr = '', rxShareToken = '', otp = '', purpose = 'Login' } = context;
+  if (kind === 'booking') {
+    return buildBookingConfirmationComponents(apt, clinicSettings, templateName);
+  }
+  if (kind === 'feedback') {
+    return buildFeedbackComponents(apt, rxShareToken, templateName, clinicSettings);
+  }
+  if (kind === 'followup') {
+    return buildFollowupReminderComponents(apt, statusLabel, targetDateStr, rxShareToken, clinicSettings);
+  }
+  if (kind === 'otp') {
+    return buildOtpComponents(otp, { purpose });
+  }
+  return [];
+}
+
+/**
+ * Resolve Meta API template `components` using the live Meta template schema +
+ * saved Clinic Settings parameter map. Falls back to legacy builders ONLY when the
+ * Meta schema cannot be retrieved (never swallows TEMPLATE_MAPPING_ERROR).
+ */
+export async function resolveTemplateComponents({
+  db = null,
+  fetchImpl = fetch,
+  kind,
+  templateName,
+  languageCode = '',
+  clinicSettings = {},
+  apt = {},
+  statusLabel = '',
+  targetDateStr = '',
+  rxShareToken = '',
+  otp = '',
+  purpose = 'Login',
+  forceRefresh = false,
+  nowMs = Date.now(),
+  ttlMs = TEMPLATE_CACHE_TTL_MS
+} = {}) {
+  const context = { apt, clinicSettings, statusLabel, targetDateStr, rxShareToken, otp, purpose };
+  const schemaResult = await getCachedMetaTemplateSchemaWithMeta({
+    db,
+    templateName,
+    languageCode,
+    fetchImpl,
+    forceRefresh,
+    nowMs,
+    ttlMs
+  });
+
+  if (schemaResult.schema && Array.isArray(schemaResult.schema.components)) {
+    const paramMap = clinicSettings?.whatsappTemplateParamMaps?.[kind] || null;
+    const built = buildAutoTemplateComponents({
+      schema: schemaResult.schema,
+      kind,
+      paramMap,
+      context
+    });
+    return {
+      ...built,
+      schema: schemaResult.schema,
+      fromCache: schemaResult.fromCache,
+      mode: 'auto'
+    };
+  }
+
+  return {
+    components: buildLegacyFallbackComponents(kind, context, templateName),
+    bodyText: schemaResult.schema?.bodyText || null,
+    bodyParamValues: null,
+    bodyParamMap: null,
+    schema: schemaResult.schema || null,
+    fromCache: false,
+    mode: 'legacy_fallback'
+  };
+}
+
+/**
+ * Resolve schema-driven template components and send via Meta Cloud API.
+ * If Meta returns error #132018 and the schema came from cache, refreshes the schema
+ * once (forceRefresh: true), rebuilds components, and retries once.
+ */
+export async function sendTemplateMessageWithAutoParams({
+  to,
+  templateName,
+  languageCode,
+  kind,
+  db = null,
+  fetchImpl = fetch,
+  clinicSettings = {},
+  apt = {},
+  statusLabel = '',
+  targetDateStr = '',
+  rxShareToken = '',
+  otp = '',
+  purpose = 'Login',
+  nowMs = Date.now(),
+  ttlMs = TEMPLATE_CACHE_TTL_MS
+} = {}) {
+  let resolved;
+  try {
+    resolved = await resolveTemplateComponents({
+      db,
+      fetchImpl,
+      kind,
+      templateName,
+      languageCode,
+      clinicSettings,
+      apt,
+      statusLabel,
+      targetDateStr,
+      rxShareToken,
+      otp,
+      purpose,
+      nowMs,
+      ttlMs
+    });
+  } catch (err) {
+    if (err?.code === 'TEMPLATE_MAPPING_ERROR') {
+      return {
+        result: {
+          ok: false,
+          status: 400,
+          error: err.message,
+          mappingError: true
+        },
+        resolved: null
+      };
+    }
+    throw err;
+  }
+
+  let result = await sendTemplateMessage({
+    to,
+    templateName,
+    languageCode,
+    components: resolved.components,
+    fetchImpl
+  });
+
+  if (!result.ok && Number(result.raw?.error?.code) === 132018 && resolved.fromCache) {
+    try {
+      const refreshed = await resolveTemplateComponents({
+        db,
+        fetchImpl,
+        kind,
+        templateName,
+        languageCode,
+        clinicSettings,
+        apt,
+        statusLabel,
+        targetDateStr,
+        rxShareToken,
+        otp,
+        purpose,
+        forceRefresh: true,
+        nowMs,
+        ttlMs
+      });
+      if (refreshed.mode === 'auto') {
+        resolved = refreshed;
+        result = await sendTemplateMessage({
+          to,
+          templateName,
+          languageCode,
+          components: refreshed.components,
+          fetchImpl
+        });
+      }
+    } catch (retryErr) {
+      if (retryErr?.code === 'TEMPLATE_MAPPING_ERROR') {
+        return {
+          result: {
+            ok: false,
+            status: 400,
+            error: retryErr.message,
+            mappingError: true
+          },
+          resolved: null
+        };
+      }
+      // Keep original Meta #132018 result if refresh itself threw unexpectedly
+    }
+  }
+
+  return { result, resolved };
+}
+
+/**
+ * Fetch a WhatsApp message template full schema (components + parameter_format) directly from Meta Graph API.
+ */
+async function fetchMetaTemplateSchema({
   templateName,
   languageCode = '',
   fetchImpl = fetch,
@@ -869,74 +1623,121 @@ async function fetchMetaTemplateBody({
   ttlMs = TEMPLATE_CACHE_TTL_MS
 }) {
   const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
-  if (!accessToken || !templateName) return null;
+  if (!accessToken) {
+    return { schema: null, error: 'WHATSAPP_ACCESS_TOKEN is not configured.' };
+  }
+  if (!templateName) {
+    return { schema: null, error: 'Template name is required.' };
+  }
 
   const graphVersion = (process.env.WHATSAPP_GRAPH_VERSION || DEFAULT_GRAPH_VERSION).trim();
   const wabaId = await resolveWabaId({ accessToken, graphVersion, fetchImpl, nowMs, ttlMs });
-  if (!wabaId) return null;
+  if (!wabaId) {
+    return {
+      schema: null,
+      error: 'Could not resolve WhatsApp Business Account ID. Ensure WHATSAPP_ACCESS_TOKEN has whatsapp_business_management scope or set WHATSAPP_BUSINESS_ACCOUNT_ID.'
+    };
+  }
 
   try {
     const url = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(wabaId)}/message_templates`
-      + `?name=${encodeURIComponent(templateName)}&fields=name,language,status,components`;
+      + `?name=${encodeURIComponent(templateName)}&fields=name,language,status,parameter_format,components`;
     const res = await fetchImpl(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: getTimeoutSignal(5000)
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !Array.isArray(data?.data) || data.data.length === 0) return null;
+    if (!res.ok) {
+      return {
+        schema: null,
+        error: data?.error?.message || `Meta API error (${res.status}) while fetching template.`
+      };
+    }
+    if (!Array.isArray(data?.data) || data.data.length === 0) {
+      return {
+        schema: null,
+        error: `Template "${templateName}"${languageCode ? ` (${languageCode})` : ''} was not found in Meta WhatsApp Manager.`
+      };
+    }
 
-    const exact = data.data.find(
-      (item) => item?.name === templateName && item?.language === languageCode
-    );
-    const fallback = data.data.find((item) => item?.name === templateName);
-    const entry = exact || fallback;
-    if (!entry || !Array.isArray(entry.components)) return null;
+    const exact = languageCode
+      ? data.data.find((item) => item?.name === templateName && item?.language === languageCode)
+      : null;
+    if (languageCode && !exact) {
+      const availableLangs = data.data
+        .filter((item) => item?.name === templateName && item?.language)
+        .map((item) => item.language);
+      if (availableLangs.length > 0) {
+        return {
+          schema: null,
+          error: `Template "${templateName}" exists on Meta, but not for language "${languageCode}". Available: ${availableLangs.join(', ')}.`
+        };
+      }
+    }
+    const entry = exact || data.data.find((item) => item?.name === templateName);
+    if (!entry || !Array.isArray(entry.components)) {
+      return {
+        schema: null,
+        error: `Template "${templateName}" returned incomplete metadata from Meta.`
+      };
+    }
 
     const bodyComp = entry.components.find(
       (c) => String(c?.type || '').toUpperCase() === 'BODY' && typeof c?.text === 'string'
     );
-    if (!bodyComp?.text) return null;
 
     return {
-      bodyText: bodyComp.text,
-      language: entry.language || languageCode || null,
-      status: entry.status || null,
-      wabaId
+      schema: {
+        templateName: entry.name || templateName,
+        languageCode: languageCode || entry.language || '',
+        metaLanguage: entry.language || languageCode || null,
+        status: entry.status || null,
+        parameterFormat: String(entry.parameter_format || 'POSITIONAL').toUpperCase(),
+        components: entry.components,
+        bodyText: bodyComp?.text || '',
+        wabaId
+      },
+      error: null
     };
   } catch (err) {
     console.warn(`Failed fetching Meta template "${templateName}":`, err?.message || err);
-    return null;
+    return {
+      schema: null,
+      error: err?.message || `Failed fetching template "${templateName}" from Meta.`
+    };
   }
 }
 
 /**
- * Retrieve template BODY text with 3-day two-tier cache (in-memory + Firestore).
- * Falls back to stale cached text if Meta API is temporarily unavailable.
+ * Retrieve full Meta template schema with 3-day two-tier cache (in-memory + Firestore).
+ * Returns { schema, fromCache, error }. Treats legacy body-only cache entries as a schema miss.
  */
-export async function getCachedMetaTemplateBody({
+export async function getCachedMetaTemplateSchemaWithMeta({
   db = null,
   templateName,
   languageCode = '',
   fetchImpl = fetch,
+  forceRefresh = false,
   nowMs = Date.now(),
   ttlMs = TEMPLATE_CACHE_TTL_MS
 } = {}) {
   const cleanName = String(templateName || '').trim();
   const cleanLang = String(languageCode || '').trim();
-  if (!cleanName) return null;
+  if (!cleanName) return { schema: null, fromCache: false, error: 'Template name is required.' };
 
   const cacheKey = toTemplateCacheDocId(cleanName, cleanLang);
 
   // 1. In-memory cache (fast path for batch jobs)
   const mem = templateMemoryCache.get(cacheKey);
-  if (mem?.bodyText && nowMs - mem.fetchedAtMs < ttlMs) {
-    return mem.bodyText;
+  if (!forceRefresh && mem?.schema && Array.isArray(mem.schema.components) && nowMs - mem.fetchedAtMs < ttlMs) {
+    return { schema: mem.schema, fromCache: true, error: null };
   }
 
   // 2. Persistent Firestore cache (survives serverless cold starts for 3 days)
-  let staleBodyText = mem?.bodyText || null;
-  if (db?.collection) {
+  let staleSchema = mem?.schema && Array.isArray(mem.schema.components) ? mem.schema : null;
+  let staleBodyText = mem?.bodyText || staleSchema?.bodyText || null;
+  if (!forceRefresh && db?.collection) {
     try {
       const snap = await db.collection(TEMPLATE_CACHE_COLLECTION).doc(cacheKey).get();
       if (snap?.exists) {
@@ -944,9 +1745,26 @@ export async function getCachedMetaTemplateBody({
         const fetchedAtMs = Number(cached.fetchedAtMs || Date.parse(cached.fetchedAt || '') || 0);
         if (typeof cached.bodyText === 'string' && cached.bodyText) {
           staleBodyText = cached.bodyText;
+        }
+        if (Array.isArray(cached.components)) {
+          const cachedSchema = {
+            templateName: cached.templateName || cleanName,
+            languageCode: cached.languageCode || cleanLang,
+            metaLanguage: cached.metaLanguage || cleanLang || null,
+            status: cached.status || null,
+            parameterFormat: String(cached.parameterFormat || 'POSITIONAL').toUpperCase(),
+            components: cached.components,
+            bodyText: cached.bodyText || '',
+            wabaId: cached.wabaId || null
+          };
+          staleSchema = cachedSchema;
           if (fetchedAtMs > 0 && nowMs - fetchedAtMs < ttlMs) {
-            templateMemoryCache.set(cacheKey, { bodyText: cached.bodyText, fetchedAtMs });
-            return cached.bodyText;
+            templateMemoryCache.set(cacheKey, {
+              bodyText: cachedSchema.bodyText,
+              schema: cachedSchema,
+              fetchedAtMs
+            });
+            return { schema: cachedSchema, fromCache: true, error: null };
           }
         }
       }
@@ -955,32 +1773,40 @@ export async function getCachedMetaTemplateBody({
     }
   }
 
-  // 3. Deduplicate concurrent Meta API refreshes in the same process
-  if (inFlightTemplateFetches.has(cacheKey)) {
+  // 3. Deduplicate concurrent Meta API refreshes in the same process (unless forcing refresh)
+  if (!forceRefresh && inFlightTemplateFetches.has(cacheKey)) {
     const result = await inFlightTemplateFetches.get(cacheKey);
-    return result || staleBodyText;
+    if (result?.schema) return { schema: result.schema, fromCache: false, error: null };
+    if (staleSchema) return { schema: staleSchema, fromCache: true, error: result?.error || null };
+    return { schema: null, fromCache: false, error: result?.error || null };
   }
 
   const refreshPromise = (async () => {
-    const fetched = await fetchMetaTemplateBody({
+    const fetched = await fetchMetaTemplateSchema({
       templateName: cleanName,
       languageCode: cleanLang,
       fetchImpl,
       nowMs,
       ttlMs
     });
-    if (!fetched?.bodyText) return null;
+    if (!fetched?.schema) return fetched;
 
-    templateMemoryCache.set(cacheKey, { bodyText: fetched.bodyText, fetchedAtMs: nowMs });
+    templateMemoryCache.set(cacheKey, {
+      bodyText: fetched.schema.bodyText,
+      schema: fetched.schema,
+      fetchedAtMs: nowMs
+    });
     if (db?.collection) {
       try {
         await db.collection(TEMPLATE_CACHE_COLLECTION).doc(cacheKey).set({
           templateName: cleanName,
           languageCode: cleanLang,
-          metaLanguage: fetched.language,
-          status: fetched.status,
-          wabaId: fetched.wabaId,
-          bodyText: fetched.bodyText,
+          metaLanguage: fetched.schema.metaLanguage,
+          status: fetched.schema.status,
+          parameterFormat: fetched.schema.parameterFormat,
+          components: fetched.schema.components,
+          wabaId: fetched.schema.wabaId,
+          bodyText: fetched.schema.bodyText,
           fetchedAt: new Date(nowMs).toISOString(),
           fetchedAtMs: nowMs,
           expiresAt: new Date(nowMs + ttlMs).toISOString()
@@ -990,16 +1816,45 @@ export async function getCachedMetaTemplateBody({
       }
     }
 
-    return fetched.bodyText;
+    return fetched;
   })();
 
-  inFlightTemplateFetches.set(cacheKey, refreshPromise);
-  try {
-    const freshBodyText = await refreshPromise;
-    return freshBodyText || staleBodyText;
-  } finally {
-    inFlightTemplateFetches.delete(cacheKey);
+  if (!forceRefresh) {
+    inFlightTemplateFetches.set(cacheKey, refreshPromise);
   }
+  try {
+    const fresh = await refreshPromise;
+    if (fresh?.schema) return { schema: fresh.schema, fromCache: false, error: null };
+    if (!forceRefresh && staleSchema) {
+      return { schema: staleSchema, fromCache: true, error: fresh?.error || null };
+    }
+    if (!forceRefresh && staleBodyText) {
+      return {
+        schema: {
+          templateName: cleanName,
+          languageCode: cleanLang,
+          bodyText: staleBodyText,
+          components: null
+        },
+        fromCache: true,
+        error: fresh?.error || null
+      };
+    }
+    return { schema: null, fromCache: false, error: fresh?.error || null };
+  } finally {
+    if (!forceRefresh) {
+      inFlightTemplateFetches.delete(cacheKey);
+    }
+  }
+}
+
+/**
+ * Retrieve template BODY text with 3-day two-tier cache (in-memory + Firestore).
+ * Falls back to stale cached text if Meta API is temporarily unavailable.
+ */
+export async function getCachedMetaTemplateBody(options = {}) {
+  const res = await getCachedMetaTemplateSchemaWithMeta(options);
+  return res?.schema?.bodyText || null;
 }
 
 function getTemplateLogParams({
@@ -1025,12 +1880,18 @@ function getTemplateLogParams({
   return [];
 }
 
-function renderTemplateBody(bodyText, params = []) {
+function renderTemplateBody(bodyText, params = [], paramMap = null) {
   if (!bodyText) return '';
-  return String(bodyText).replace(/\{\{(\d+)\}\}/g, (match, indexStr) => {
-    const idx = Number(indexStr) - 1;
-    if (idx >= 0 && idx < params.length && params[idx] !== undefined && params[idx] !== null) {
-      return String(params[idx]);
+  return String(bodyText).replace(/\{\{([^}]+)\}\}/g, (match, rawKey) => {
+    const key = String(rawKey || '').trim();
+    if (paramMap && Object.prototype.hasOwnProperty.call(paramMap, key) && paramMap[key] !== undefined && paramMap[key] !== null) {
+      return String(paramMap[key]);
+    }
+    if (/^\d+$/.test(key)) {
+      const idx = Number(key) - 1;
+      if (Array.isArray(params) && idx >= 0 && idx < params.length && params[idx] !== undefined && params[idx] !== null) {
+        return String(params[idx]);
+      }
     }
     return match;
   });
@@ -1047,9 +1908,16 @@ export async function resolveTemplateLogText(options = {}) {
     fetchImpl = fetch,
     templateName = '',
     languageCode = '',
+    bodyText = null,
+    bodyParamValues = null,
+    bodyParamMap = null,
     nowMs = Date.now(),
     ttlMs = TEMPLATE_CACHE_TTL_MS
   } = options;
+
+  if (bodyText && (Array.isArray(bodyParamValues) || bodyParamMap)) {
+    return renderTemplateBody(bodyText, bodyParamValues || [], bodyParamMap);
+  }
 
   const cleanName = String(templateName || '').trim();
   const cleanLang = String(languageCode || '').trim();
@@ -1063,7 +1931,7 @@ export async function resolveTemplateLogText(options = {}) {
       ttlMs
     });
     if (liveBody) {
-      return renderTemplateBody(liveBody, getTemplateLogParams(options));
+      return renderTemplateBody(liveBody, bodyParamValues || getTemplateLogParams(options), bodyParamMap);
     }
   }
 
