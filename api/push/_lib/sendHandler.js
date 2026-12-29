@@ -83,6 +83,7 @@ export async function handlePushSend(req, res, deps = {}) {
       let sent = 0;
       let skipped = 0;
       let failed = 0;
+      const errors = [];
 
       for (const docSnap of snap.docs) {
         const sub = docSnap.data() || {};
@@ -91,7 +92,7 @@ export async function handlePushSend(req, res, deps = {}) {
           skipped += 1;
           continue;
         }
-        const result = await sendFcmPatientPush({ messaging, fcmToken, payload, apt });
+        const result = await sendFcmPatientPush({ messaging, fcmToken, payload, apt, eventType, role });
         if (result.ok) {
           sent += 1;
         } else if (result.invalidToken) {
@@ -99,10 +100,20 @@ export async function handlePushSend(req, res, deps = {}) {
           skipped += 1;
         } else {
           failed += 1;
+          if (errors.length < 5 && result.error) errors.push(result.error);
         }
       }
 
-      return res.status(200).json({ ok: true, bookingId, eventType, role, sent, skipped, failed });
+      return res.status(200).json({
+        ok: true,
+        bookingId,
+        eventType,
+        role,
+        sent,
+        skipped,
+        failed,
+        ...(errors.length > 0 ? { errors } : {})
+      });
     }
 
     // Default: patient single-booking push
@@ -125,7 +136,7 @@ export async function handlePushSend(req, res, deps = {}) {
 
     const apt = { id: aptSnap.id, ...aptSnap.data() };
     const payload = buildPatientPushPayload(eventType, apt);
-    const result = await sendFcmPatientPush({ messaging, fcmToken, payload, apt });
+    const result = await sendFcmPatientPush({ messaging, fcmToken, payload, apt, eventType, role });
 
     if (result.invalidToken) {
       await subRef.update({ fcmToken: null }).catch(() => {});

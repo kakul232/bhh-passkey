@@ -238,7 +238,7 @@ export function buildRolePushPayload(role, eventType, apt = {}, feedback = null,
 /**
  * Send a data+webpush FCM message compatible with public/sw.js.
  */
-export async function sendFcmPatientPush({ messaging, fcmToken, payload, apt = {} }) {
+export async function sendFcmPatientPush({ messaging, fcmToken, payload, apt = {}, eventType = '', role = '' }) {
   if (!fcmToken || typeof fcmToken !== 'string') {
     return { ok: false, skipped: true, reason: 'missing_fcm_token' };
   }
@@ -258,6 +258,8 @@ export async function sendFcmPatientPush({ messaging, fcmToken, payload, apt = {
       body: String(payload.body || ''),
       tag: String(payload.tag || `bhh-notif-${Date.now()}`),
       url: String(payload.url || '/portal'),
+      eventType: String(eventType || ''),
+      role: String(role || ''),
       appointmentId: String(apt.id || ''),
       patientName: String(apt.patientName || ''),
       patientPhone: String(apt.patientPhone || ''),
@@ -270,13 +272,15 @@ export async function sendFcmPatientPush({ messaging, fcmToken, payload, apt = {
       notification: {
         title: String(payload.title),
         body: String(payload.body || ''),
-        icon: '/favicon.svg',
-        badge: '/favicon.svg',
+        icon: '/logo-192x192.png',
+        badge: '/logo-192x192.png',
         tag: String(payload.tag || `bhh-notif-${Date.now()}`),
         requireInteraction: true,
         actions,
         data: {
           url: String(payload.url || '/portal'),
+          eventType: String(eventType || ''),
+          role: String(role || ''),
           appointmentId: String(apt.id || ''),
           patientName: String(apt.patientName || ''),
           patientPhone: String(apt.patientPhone || ''),
