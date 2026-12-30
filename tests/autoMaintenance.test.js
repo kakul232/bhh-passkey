@@ -81,6 +81,10 @@ function createMockDb(initial = {}) {
               store[name][id] = opts?.merge
                 ? { ...(store[name][id] || {}), ...data }
                 : { ...data };
+            },
+            async update(data) {
+              store[name] = store[name] || {};
+              store[name][id] = { ...(store[name][id] || {}), ...data };
             }
           };
         }
@@ -234,6 +238,67 @@ test('auto-maintenance skips no-show task when disabled in clinic settings', asy
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.noShow.skipped, true);
     assert.equal(res.body.noShow.reason, 'disabled_in_settings');
+  } finally {
+    if (prev === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prev;
+  }
+});
+
+test('auto-maintenance job=slots creates rolling 8-day slots, respects Wed/Sat & dayWiseTimings, and prunes >14d keys', async () => {
+  const prev = process.env.WHATSAPP_CRON_SECRET;
+  process.env.WHATSAPP_CRON_SECRET = 'test-cron-secret';
+  try {
+    // 2026-12-30 (Wednesday) 00:05 AM IST = 2026-12-29T18:35:00Z
+    const now = new Date('2026-12-29T18:35:00.000Z');
+    const db = createMockDb({
+      clinic_config: {
+        settings: {
+          dateWiseSlots: {
+            '2026-12-10': ['10:00 AM'], // older than 14 days (cutoff 2026-12-16) -> prune
+            '2026-12-30': ['10:00 AM', '10:20 AM'] // existing -> preserve
+          }
+        }
+      }
+    });
+
+    // Dry run previews without mutating Firestore
+    const dryRes = createMockRes();
+    await handleAutoMaintenance(
+      { method: 'POST', headers: { authorization: 'Bearer test-cron-secret' }, query: { job: 'slots', dryRun: 'true' }, body: {} },
+      dryRes,
+      { db, now }
+    );
+    assert.equal(dryRes.statusCode, 200);
+    assert.equal(dryRes.body.slots.createdCount, 7); // 8-day window minus existing 2026-12-30
+    assert.equal(dryRes.body.slots.prunedCount, 1);
+    assert.deepEqual(dryRes.body.slots.wouldPrune, ['2026-12-10']);
+    assert.equal(dryRes.body.slots.horizonEndIso, '2027-01-06');
+    assert.ok(db.store.clinic_config.settings.dateWiseSlots['2026-12-10']);
+
+    // Live run creates missing days, preserves 2026-12-30, prunes 2026-12-10
+    const liveRes = createMockRes();
+    await handleAutoMaintenance(
+      { method: 'POST', headers: { authorization: 'Bearer test-cron-secret' }, query: { job: 'slots' }, body: {} },
+      liveRes,
+      { db, now }
+    );
+    assert.equal(liveRes.statusCode, 200);
+    const saved = db.store.clinic_config.settings.dateWiseSlots;
+    assert.equal(saved['2026-12-10'], undefined);
+    assert.deepEqual(saved['2026-12-30'], ['10:00 AM', '10:20 AM']); // preserved
+    assert.equal(saved['2026-12-31'].length, 19); // Thursday full day
+    assert.equal(saved['2027-01-02'].length, 13); // Saturday 1st half only
+    assert.equal(saved['2027-01-06'].length, 13); // Wednesday 1st half only
+
+    // Repeat run is a clean no-op
+    const repeatRes = createMockRes();
+    await handleAutoMaintenance(
+      { method: 'POST', headers: { authorization: 'Bearer test-cron-secret' }, query: { job: 'slots' }, body: {} },
+      repeatRes,
+      { db, now }
+    );
+    assert.equal(repeatRes.body.slots.createdCount, 0);
+    assert.equal(repeatRes.body.slots.prunedCount, 0);
   } finally {
     if (prev === undefined) delete process.env.WHATSAPP_CRON_SECRET;
     else process.env.WHATSAPP_CRON_SECRET = prev;

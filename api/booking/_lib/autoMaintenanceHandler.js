@@ -5,6 +5,136 @@ import { getClinicSettings } from '../../whatsapp/_lib/metaClient.js';
 const GRACE_MAP = { '30m': 30, '45m': 45, '60m': 60 };
 const MAX_BIN_RETENTION_MS = 48 * 60 * 60 * 1000; // 48 hours (DPDPA retention window)
 
+// Standard Clinic Timings & Shifts (20-Minute Intervals) — matches homeo/scripts/auto-create-slots.js
+const FIRST_HALF_SLOTS = [
+  '10:00 AM', '10:20 AM', '10:40 AM',
+  '11:00 AM', '11:20 AM', '11:40 AM',
+  '12:00 PM', '12:20 PM', '12:40 PM',
+  '01:00 PM', '01:20 PM', '01:40 PM',
+  '02:00 PM'
+];
+const SECOND_HALF_SLOTS = [
+  '03:30 PM', '03:50 PM', '04:10 PM',
+  '04:30 PM', '04:50 PM', '05:10 PM'
+];
+const FULL_DAY_SLOTS = [...FIRST_HALF_SLOTS, ...SECOND_HALF_SLOTS];
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const SLOT_HORIZON_DAYS = 8; // offset 0..7
+const SLOT_PRUNE_AGE_DAYS = 14;
+
+export function getIstDateInfo(now = new Date(), offsetDays = 0) {
+  const target = now instanceof Date ? now : new Date(now);
+  const istIso = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(target);
+  const [year, month, day] = istIso.split('-').map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + offsetDays));
+  const iso = `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+  return {
+    iso,
+    dayOfWeek: DAY_NAMES[shifted.getUTCDay()],
+    dayIndex: shifted.getUTCDay()
+  };
+}
+
+export function generateTimeSlots(startTime, endTime, durationMinutes) {
+  if (!startTime || !endTime || !durationMinutes || Number(durationMinutes) <= 0) return [];
+  const dur = parseInt(durationMinutes, 10);
+  const [sh, sm] = startTime.split(':').map(Number);
+  const [eh, em] = endTime.split(':').map(Number);
+  const startMin = sh * 60 + sm;
+  let endMin = eh * 60 + em;
+
+  if (endMin === 0 && startMin > 0) endMin = 1440;
+  else if (endMin <= startMin) endMin += 1440;
+
+  const slots = [];
+  for (let cur = startMin; cur + dur <= endMin; cur += dur) {
+    const totalM = cur % 1440;
+    const h24 = Math.floor(totalM / 60);
+    const m = totalM % 60;
+    const ampm = h24 >= 12 ? 'PM' : 'AM';
+    let h12 = h24 % 12;
+    if (h12 === 0) h12 = 12;
+    slots.push(`${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${ampm}`);
+  }
+  return slots;
+}
+
+export function getSlotsForDayOfWeek(dayOfWeek, dayWiseTimings = null) {
+  if (dayWiseTimings && dayWiseTimings[dayOfWeek]) {
+    const dayCfg = dayWiseTimings[dayOfWeek];
+    if (!dayCfg.isOpen) return [];
+    const dur = Number(dayCfg.slotDuration) || 20;
+    const shift = dayCfg.shiftType || 'both';
+    if (shift === 'first_half') {
+      return generateTimeSlots(dayCfg.firstHalfStart || '10:00', dayCfg.firstHalfEnd || '14:00', dur);
+    }
+    if (shift === 'second_half') {
+      return generateTimeSlots(dayCfg.secondHalfStart || '15:30', dayCfg.secondHalfEnd || '17:10', dur);
+    }
+    const s1 = generateTimeSlots(dayCfg.firstHalfStart || '10:00', dayCfg.firstHalfEnd || '14:00', dur);
+    const s2 = (dayCfg.secondHalfStart && dayCfg.secondHalfEnd)
+      ? generateTimeSlots(dayCfg.secondHalfStart, dayCfg.secondHalfEnd, dur)
+      : [];
+    return [...s1, ...s2];
+  }
+
+  if (dayOfWeek === 'Wednesday' || dayOfWeek === 'Saturday') {
+    return [...FIRST_HALF_SLOTS];
+  }
+  return [...FULL_DAY_SLOTS];
+}
+
+async function runAutoCreateSlotsTask(db, now, nowIso, dryRun) {
+  const settingsRef = db.collection('clinic_config').doc('settings');
+  const snap = await settingsRef.get();
+  const raw = snap.exists ? (snap.data() || {}) : {};
+  const dateWiseSlots = { ...(raw.dateWiseSlots || {}) };
+  const dayWiseTimings = raw.dayWiseTimings || null;
+
+  const created = [];
+  for (let offset = 0; offset < SLOT_HORIZON_DAYS; offset += 1) {
+    const info = getIstDateInfo(now, offset);
+    const existing = dateWiseSlots[info.iso];
+    if (!Array.isArray(existing) || existing.length === 0) {
+      const slots = getSlotsForDayOfWeek(info.dayOfWeek, dayWiseTimings);
+      dateWiseSlots[info.iso] = slots;
+      created.push({ date: info.iso, dayOfWeek: info.dayOfWeek, slotCount: slots.length });
+    }
+  }
+
+  const pruneCutoffIso = getIstDateInfo(now, -SLOT_PRUNE_AGE_DAYS).iso;
+  const prunedKeys = [];
+  for (const key of Object.keys(dateWiseSlots)) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key) && key < pruneCutoffIso) {
+      delete dateWiseSlots[key];
+      prunedKeys.push(key);
+    }
+  }
+
+  if (!dryRun && (created.length > 0 || prunedKeys.length > 0)) {
+    const payload = { dateWiseSlots, updatedAt: nowIso };
+    // Use update() when keys were deleted so Firestore removes pruned map entries instead of deep-merging them back.
+    if (prunedKeys.length > 0 && typeof settingsRef.update === 'function') {
+      await settingsRef.update(payload);
+    } else {
+      await settingsRef.set(payload, { merge: true });
+    }
+  }
+
+  return {
+    createdCount: created.length,
+    prunedCount: prunedKeys.length,
+    pruneCutoffIso,
+    horizonEndIso: getIstDateInfo(now, SLOT_HORIZON_DAYS - 1).iso,
+    ...(dryRun ? { wouldCreate: created, wouldPrune: prunedKeys } : { created, pruned: prunedKeys })
+  };
+}
+
 function isAuthorizedCron(req) {
   const secret = (
     process.env.MAINTENANCE_CRON_SECRET ||
@@ -180,8 +310,8 @@ async function queryBinnedUpTo(db, cutoffIso) {
 }
 
 /**
- * Scheduled clinic auto-maintenance endpoint (replaces auto-cancel-no-show-cron.yml GitHub Action):
- *   POST|GET /api/booking/auto-maintenance?job=all|no-show|purge&dryRun=true
+ * Scheduled clinic auto-maintenance endpoint (replaces auto-cancel-no-show-cron.yml & auto-create-slots-cron.yml):
+ *   POST|GET /api/booking/auto-maintenance?job=all|no-show|purge|slots&dryRun=true
  *
  * Auth: `Authorization: Bearer <MAINTENANCE_CRON_SECRET | CRON_SECRET | WHATSAPP_CRON_SECRET>`
  */
@@ -203,8 +333,8 @@ export async function handleAutoMaintenance(req, res, deps = {}) {
 
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const job = String(body.job || getQueryParam(req, 'job') || 'all').trim().toLowerCase();
-    if (job !== 'all' && job !== 'no-show' && job !== 'purge') {
-      return res.status(400).json({ error: `Invalid job "${job}". Expected all, no-show, or purge.` });
+    if (job !== 'all' && job !== 'no-show' && job !== 'purge' && job !== 'slots') {
+      return res.status(400).json({ error: `Invalid job "${job}". Expected all, no-show, purge, or slots.` });
     }
     const dryRun = Boolean(body.dryRun === true || getQueryParam(req, 'dryRun') === 'true');
 
@@ -216,6 +346,7 @@ export async function handleAutoMaintenance(req, res, deps = {}) {
       timeIst: ist.timeString,
       noShow: { skipped: false, released: 0, cancelled: 0 },
       purge: { purged: 0 },
+      slots: null,
       errors: []
     };
 
@@ -343,6 +474,15 @@ export async function handleAutoMaintenance(req, res, deps = {}) {
             result.errors.push(`purge:${apt.id}: ${err?.message || err}`);
           }
         }
+      }
+    }
+
+    // 3. Auto-create rolling 8-day consultation slots & prune >14d old dateWiseSlots keys
+    if (job === 'all' || job === 'slots') {
+      try {
+        result.slots = await runAutoCreateSlotsTask(db, now, nowIso, dryRun);
+      } catch (err) {
+        result.errors.push(`slots: ${err?.message || err}`);
       }
     }
 
