@@ -6,15 +6,17 @@ import {
   handleBookingOtpSend,
   handleBookingOtpVerify
 } from './_lib/bookingHandlers.js';
+import { handleAutoMaintenance } from './_lib/autoMaintenanceHandler.js';
 
 /**
- * Single Vercel serverless router for /api/booking/* (keeps Hobby function count at 12/12).
+ * Single Vercel serverless router for /api/booking/* (keeps Hobby function count at 9/12).
  * Routes:
- *   POST /api/booking/lookup
- *   POST /api/booking/cancel
- *   POST /api/booking/reschedule
- *   POST /api/booking/otp-send
- *   POST /api/booking/otp-verify
+ *   POST     /api/booking/lookup
+ *   POST     /api/booking/cancel
+ *   POST     /api/booking/reschedule
+ *   POST     /api/booking/otp-send
+ *   POST     /api/booking/otp-verify
+ *   POST|GET /api/booking/auto-maintenance
  */
 export default async function handler(req, res) {
   const rawAction = req.query?.action;
@@ -34,6 +36,9 @@ export default async function handler(req, res) {
   }
   if (action === 'otp-verify') {
     return handleBookingOtpVerify(req, res);
+  }
+  if (action === 'auto-maintenance') {
+    return handleAutoMaintenance(req, res);
   }
 
   if (handleCors(req, res)) return;
