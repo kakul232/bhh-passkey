@@ -96,8 +96,22 @@ function parseBoolFlag(val) {
   return val === true || val === 'true' || val === '1' || val === 1;
 }
 
+function parsePhoneFilter(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' && raw.trim() ? raw.split(',') : []);
+  const set = new Set();
+  for (const item of list) {
+    const norm = normalizeWhatsAppPhone(item);
+    const last10 = norm.length > 10 ? norm.slice(-10) : norm;
+    if (last10.length === 10) set.add(last10);
+  }
+  return set;
+}
+
 /**
  * Delayed post-visit feedback worker (e.g. ?job=feedback&afterDays=20&template=bhh_feedback_20d_as&lang=en).
+ * Supports optional `ph` array (10-digit/E.164 filter for targeted sends/tests; empty [] = all matched).
  * Uses existing (status ASC, date ASC) composite index to read only the exact target day's completed visits.
  */
 async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) {
@@ -107,6 +121,8 @@ async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) 
   const force = parseBoolFlag(req?.body?.force) || parseBoolFlag(getRawQueryParam(req, 'force'));
   const overrideTemplate = String(req?.body?.template || getRawQueryParam(req, 'template') || '').trim();
   const overrideLang = String(req?.body?.lang || req?.body?.language || getRawQueryParam(req, 'lang') || '').trim();
+  const allowedPhones = parsePhoneFilter(req?.body?.ph ?? getRawQueryParam(req, 'ph'));
+  const isPhoneTargeted = allowedPhones.size > 0;
 
   const todayIst = getTodayIstIso(nowMs);
   const targetDateIso = shiftIsoDate(todayIst, -afterDays);
@@ -117,9 +133,9 @@ async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) 
     return res.status(200).json({ ok: true, mode: 'delayed', afterDays, skipped: true, reason: 'auto_feedback_disabled' });
   }
 
-  // Daily idempotency guard per afterDays bucket
+  // Daily idempotency guard per afterDays bucket (skipped for dryRun, force, or targeted `ph` sends)
   let stateRef = null;
-  if (!dryRun && !force) {
+  if (!dryRun && !force && !isPhoneTargeted) {
     try {
       const privateCol = db.collection('clinic_private');
       if (typeof privateCol?.doc === 'function') {
@@ -172,13 +188,18 @@ async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) 
     const delayedMap = apt.whatsappFeedbackDelayedSent && typeof apt.whatsappFeedbackDelayedSent === 'object'
       ? apt.whatsappFeedbackDelayedSent
       : {};
-    if (delayedMap[delayedKey]) {
+    if (delayedMap[delayedKey] && !force) {
       skipped += 1;
       continue;
     }
 
     const to = normalizeWhatsAppPhone(apt.patientPhone);
     if (!isValidWhatsAppPhone(to)) {
+      skipped += 1;
+      continue;
+    }
+
+    if (isPhoneTargeted && !allowedPhones.has(to.slice(-10))) {
       skipped += 1;
       continue;
     }

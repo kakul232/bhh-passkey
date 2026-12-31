@@ -3129,6 +3129,50 @@ test('delayed feedback mode (?job=feedback&afterDays=20&template=bhh_feedback_20
     assert.equal(dupRes.statusCode, 200);
     assert.equal(dupRes.body.skipped, true);
     assert.equal(dupRes.body.reason, 'already_ran_today');
+
+    // 4. Targeted ph filter skips daily guard, filters by last 10 digits, and re-sends when force=true
+    const phRes = createMockRes();
+    await handleWhatsAppCron(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-20d-secret' },
+        query: {},
+        body: {
+          job: 'feedback',
+          afterDays: 20,
+          template: 'bhh_feedback_20d_as',
+          lang: 'en',
+          ph: ['9999999999'],
+          dryRun: true
+        }
+      },
+      phRes,
+      { db, fetchImpl, nowMs }
+    );
+    assert.equal(phRes.statusCode, 200);
+    assert.equal(phRes.body.matched, 0);
+
+    const phHitRes = createMockRes();
+    await handleWhatsAppCron(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-20d-secret' },
+        query: {},
+        body: {
+          job: 'feedback',
+          afterDays: 20,
+          template: 'bhh_feedback_20d_as',
+          lang: 'en',
+          ph: ['8011912300'],
+          force: true,
+          dryRun: true
+        }
+      },
+      phHitRes,
+      { db, fetchImpl, nowMs }
+    );
+    assert.equal(phHitRes.statusCode, 200);
+    assert.equal(phHitRes.body.matched, 1);
   } finally {
     clearMetaTemplateCache();
     if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
