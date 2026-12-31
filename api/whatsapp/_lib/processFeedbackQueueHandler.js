@@ -224,16 +224,28 @@ async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) 
     let anySuccess = false;
     let allSkipped = true;
 
-    const effectiveSettings =
-      overrideTemplate && overrideTemplate !== clinicSettings?.whatsappSelectedTemplates?.feedback
-        ? {
-            ...clinicSettings,
-            whatsappTemplateParamMaps: {
-              ...(clinicSettings?.whatsappTemplateParamMaps || {}),
-              feedback: null
-            }
+    const overrideParamMap =
+      req?.body?.paramMap && typeof req.body.paramMap === 'object'
+        ? req.body.paramMap
+        : null;
+
+    const effectiveSettings = overrideParamMap
+      ? {
+          ...clinicSettings,
+          whatsappTemplateParamMaps: {
+            ...(clinicSettings?.whatsappTemplateParamMaps || {}),
+            feedback: overrideParamMap
           }
-        : clinicSettings;
+        }
+      : (overrideTemplate && overrideTemplate !== clinicSettings?.whatsappSelectedTemplates?.feedback
+          ? {
+              ...clinicSettings,
+              whatsappTemplateParamMaps: {
+                ...(clinicSettings?.whatsappTemplateParamMaps || {}),
+                feedback: null
+              }
+            }
+          : clinicSettings);
 
     for (const { templateName, languageCode } of targets) {
       const { result, resolved } = await sendTemplateMessageWithAutoParams({
@@ -245,7 +257,8 @@ async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) 
         fetchImpl,
         clinicSettings: effectiveSettings,
         apt,
-        rxShareToken
+        rxShareToken,
+        afterDays
       });
 
       await writeWhatsAppLog(db, {

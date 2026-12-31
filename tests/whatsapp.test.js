@@ -2474,6 +2474,31 @@ test('buildAutoTemplateComponents matches live Meta schema, honors saved paramMa
     { type: 'coupon_code', coupon_code: '482910' }
   ]);
 
+  // 3b. 4-param delayed feedback template (e.g. bhh_feedbak_nth_days_as) auto-maps afterDays to {{4}}
+  const nthDaySchema = {
+    templateName: 'bhh_feedbak_nth_days_as',
+    languageCode: 'en',
+    status: 'APPROVED',
+    components: [
+      { type: 'BODY', text: 'নমস্কাৰ {{1}}, ID: {{2}}, তাৰিখ: {{3}} ({{4}} দিন হ\'ল)' },
+      { type: 'BUTTONS', buttons: [{ type: 'URL', text: 'Share', url: 'https://barmanhomoeohall.in/feedback/{{1}}' }] }
+    ]
+  };
+  const nthDayBuilt = buildAutoTemplateComponents({
+    schema: nthDaySchema,
+    kind: 'feedback',
+    context: {
+      apt: { id: 'BHH-20', patientName: 'Latika Das', date: '2026-12-11', timeSlot: '10:30 AM' },
+      rxShareToken: 'AbCdEf123456',
+      afterDays: 20,
+      clinicSettings: { dateFormat: 'DD/MM/YYYY' }
+    }
+  });
+  assert.deepEqual(
+    nthDayBuilt.components[0].parameters.map((p) => p.text),
+    ['Latika Das', 'BHH-20', '11/12/2026 at 10:30 AM', '20']
+  );
+
   // 4. Strict failure on unmapped 5th body placeholder (never sends '-')
   const fiveParamSchema = {
     templateName: 'bhh_5_params',

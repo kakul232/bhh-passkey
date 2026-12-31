@@ -899,6 +899,7 @@ export const TEMPLATE_PARAM_CATALOG = {
     { key: 'patientName', label: 'Patient Name', sample: 'Latika Das', scope: 'text' },
     { key: 'bookingId', label: 'Booking ID', sample: 'BHH-65830', scope: 'text' },
     { key: 'visitDateTime', label: 'Visit Date & Time', sample: '29/12/2026 at 10:00 AM', scope: 'text' },
+    { key: 'afterDays', label: 'Days Since Visit', sample: '20', scope: 'text' },
     { key: 'date', label: 'Visit Date', sample: '29/12/2026', scope: 'text' },
     { key: 'time', label: 'Time Slot', sample: '10:00 AM', scope: 'text' },
     { key: 'doctorName', label: 'Doctor Name', sample: DEFAULT_DOCTOR_NAME, scope: 'text' },
@@ -926,7 +927,7 @@ export const TEMPLATE_PARAM_CATALOG = {
 
 const DEFAULT_BODY_ORDER = {
   booking: ['patientName', 'dateAndTime', 'visitType', 'bookingId'],
-  feedback: ['patientName', 'bookingId', 'visitDateTime'],
+  feedback: ['patientName', 'bookingId', 'visitDateTime', 'afterDays'],
   followup: ['patientName', 'statusLabel', 'targetDate', 'bookingId'],
   otp: ['otpCode', 'purpose']
 };
@@ -1190,6 +1191,7 @@ export function resolveTemplateParamValues({
   statusLabel = '',
   targetDateStr = '',
   rxShareToken = '',
+  afterDays = '',
   otp = '',
   purpose = 'Login'
 } = {}) {
@@ -1228,6 +1230,9 @@ export function resolveTemplateParamValues({
     return {
       ...common,
       visitDateTime: dateAndTime || 'your recent visit',
+      afterDays: afterDays !== null && afterDays !== undefined && String(afterDays).trim() !== ''
+        ? String(afterDays).trim()
+        : '',
       date: formattedDate,
       time: formattedTime,
       feedbackUrlSuffix: token
@@ -1461,13 +1466,14 @@ export async function resolveTemplateComponents({
   statusLabel = '',
   targetDateStr = '',
   rxShareToken = '',
+  afterDays = '',
   otp = '',
   purpose = 'Login',
   forceRefresh = false,
   nowMs = Date.now(),
   ttlMs = TEMPLATE_CACHE_TTL_MS
 } = {}) {
-  const context = { apt, clinicSettings, statusLabel, targetDateStr, rxShareToken, otp, purpose };
+  const context = { apt, clinicSettings, statusLabel, targetDateStr, rxShareToken, afterDays, otp, purpose };
   const schemaResult = await getCachedMetaTemplateSchemaWithMeta({
     db,
     templateName,
@@ -1522,6 +1528,7 @@ export async function sendTemplateMessageWithAutoParams({
   statusLabel = '',
   targetDateStr = '',
   rxShareToken = '',
+  afterDays = '',
   otp = '',
   purpose = 'Login',
   nowMs = Date.now(),
@@ -1540,6 +1547,7 @@ export async function sendTemplateMessageWithAutoParams({
       statusLabel,
       targetDateStr,
       rxShareToken,
+      afterDays,
       otp,
       purpose,
       nowMs,
@@ -1581,6 +1589,7 @@ export async function sendTemplateMessageWithAutoParams({
         statusLabel,
         targetDateStr,
         rxShareToken,
+        afterDays,
         otp,
         purpose,
         forceRefresh: true,
