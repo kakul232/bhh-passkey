@@ -40,6 +40,17 @@ function createCaptureRes() {
   };
 }
 
+function buildFeedbackReq(req) {
+  return {
+    ...req,
+    method: req.method,
+    headers: req.headers,
+    url: req.url,
+    body: { ...(req.body && typeof req.body === 'object' ? req.body : {}), job: 'feedback' },
+    query: { ...(req.query && typeof req.query === 'object' ? req.query : {}), job: 'feedback' }
+  };
+}
+
 /**
  * Dedicated cron worker endpoint for WhatsApp automation:
  *   POST|GET /api/whatsapp/cron?job=feedback|followup|both
@@ -68,22 +79,12 @@ export async function handleWhatsAppCron(req, res, deps = {}) {
   }
 
   if (job === 'feedback') {
-    const feedbackReq = {
-      ...req,
-      body: { ...(req.body && typeof req.body === 'object' ? req.body : {}), job: 'feedback' },
-      query: { ...(req.query && typeof req.query === 'object' ? req.query : {}), job: 'feedback' }
-    };
-    return handleProcessFeedbackQueue(feedbackReq, res, deps);
+    return handleProcessFeedbackQueue(buildFeedbackReq(req), res, deps);
   }
 
   // job === 'both': run feedback queue then follow-up reminders and return combined summary
   const feedbackCapture = createCaptureRes();
-  const feedbackReq = {
-    ...req,
-    body: { ...(req.body && typeof req.body === 'object' ? req.body : {}), job: 'feedback' },
-    query: { ...(req.query && typeof req.query === 'object' ? req.query : {}), job: 'feedback' }
-  };
-  await handleProcessFeedbackQueue(feedbackReq, feedbackCapture, deps);
+  await handleProcessFeedbackQueue(buildFeedbackReq(req), feedbackCapture, deps);
 
   const followupCapture = createCaptureRes();
   await handleProcessFollowupReminders(req, followupCapture, deps);
