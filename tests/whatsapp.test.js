@@ -2914,5 +2914,208 @@ test('POST /api/whatsapp/send enforces auth and routes custom followup days/temp
   }
 });
 
+test('delayed feedback mode (?job=feedback&afterDays=20&template=bhh_feedback_20d_as&lang=en) targets exact visit date, sends override template, and dedupes separately from immediate feedback', async () => {
+  clearMetaTemplateCache();
+  const prevSecret = process.env.WHATSAPP_CRON_SECRET;
+  const prevWaba = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevPhone = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  process.env.WHATSAPP_CRON_SECRET = 'cron-20d-secret';
+  process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = 'waba-20d';
+  process.env.WHATSAPP_ACCESS_TOKEN = 'token-20d';
+  process.env.WHATSAPP_PHONE_NUMBER_ID = 'phone-20d';
+
+  // 2026-12-31 10:00 AM IST -> 20 days ago = 2026-12-11
+  const nowMs = Date.parse('2026-12-31T04:30:00.000Z');
+  const appointments = {
+    'BHH-20D-OK': {
+      id: 'BHH-20D-OK',
+      patientName: 'Latika Das',
+      patientPhone: '918011912300',
+      date: '2026-12-11',
+      timeSlot: '10:30 AM',
+      status: 'Completed',
+      whatsappFeedbackSentAt: '2026-12-11T06:00:00.000Z', // already got immediate feedback -> must STILL send 20d!
+      rxShareToken: 'AbCdEf123456'
+    },
+    'BHH-20D-REVIEWED': {
+      id: 'BHH-20D-REVIEWED',
+      patientName: 'Already Reviewed',
+      patientPhone: '918011912301',
+      date: '2026-12-11',
+      timeSlot: '11:00 AM',
+      status: 'Completed',
+      hasFeedback: true
+    },
+    'BHH-20D-DUP': {
+      id: 'BHH-20D-DUP',
+      patientName: 'Already Sent 20d',
+      patientPhone: '918011912302',
+      date: '2026-12-11',
+      timeSlot: '11:30 AM',
+      status: 'Completed',
+      whatsappFeedbackDelayedSent: { '20d': '2026-12-31T04:00:00.000Z' }
+    },
+    'BHH-19D-SKIP': {
+      id: 'BHH-19D-SKIP',
+      patientName: 'Wrong Day',
+      patientPhone: '918011912303',
+      date: '2026-12-12',
+      timeSlot: '10:30 AM',
+      status: 'Completed'
+    }
+  };
+
+  const db = createMockDb({
+    clinic_config: { settings: { whatsappAutoFeedbackEnabled: true } },
+    appointments
+  });
+
+  // Override mock update to support dot-notation keys cleanly
+  const origCollection = db.collection.bind(db);
+  db.collection = (name) => {
+    const col = origCollection(name);
+    if (name === 'appointments') {
+      const origWhere = col.where.bind(col);
+      col.where = (f, o, v) => {
+        const q = origWhere(f, o, v);
+        const origGet = q.get.bind(q);
+        q.get = async () => {
+          const snap = await origGet();
+          return {
+            docs: snap.docs.map((d) => ({
+              ...d,
+              ref: {
+                async update(patch) {
+                  const target = db.store.appointments[d.id];
+                  for (const [k, val] of Object.entries(patch)) {
+                    if (k.includes('.')) {
+                      const [root, leaf] = k.split('.');
+                      target[root] = { ...(target[root] || {}), [leaf]: val };
+                    } else {
+                      target[k] = val;
+                    }
+                  }
+                }
+              }
+            }))
+          };
+        };
+        return q;
+      };
+    }
+    return col;
+  };
+
+  const sentPayloads = [];
+  const fetchImpl = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/message_templates')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            data: [
+              {
+                name: 'bhh_feedback_20d_as',
+                language: 'en',
+                status: 'APPROVED',
+                components: [
+                  { type: 'BODY', text: 'নমস্কাৰ {{1}}, ID: {{2}}, তাৰিখ: {{3}}' },
+                  {
+                    type: 'BUTTONS',
+                    buttons: [
+                      { type: 'URL', text: 'অভিজ্ঞতা শ্বেয়াৰ কৰক', url: 'https://barmanhomoeohall.in/feedback/{{1}}' },
+                      { type: 'URL', text: 'নতুন এপইণ্টমেণ্ট লওক', url: 'https://barmanhomoeohall.in/booking' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          };
+        }
+      };
+    }
+    if (u.endsWith('/messages')) {
+      sentPayloads.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, async json() { return { messages: [{ id: 'wamid.20d.1' }] }; } };
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  };
+
+  try {
+    // 1. Dry run previews only BHH-20D-OK
+    const dryRes = createMockRes();
+    await handleWhatsAppCron(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-20d-secret' },
+        query: { job: 'feedback', afterDays: '20', template: 'bhh_feedback_20d_as', lang: 'en', dryRun: 'true' },
+        body: {}
+      },
+      dryRes,
+      { db, fetchImpl, nowMs }
+    );
+    assert.equal(dryRes.statusCode, 200);
+    assert.equal(dryRes.body.mode, 'delayed');
+    assert.equal(dryRes.body.targetDateIso, '2026-12-11');
+    assert.equal(dryRes.body.matched, 1);
+    assert.equal(dryRes.body.preview[0].bookingId, 'BHH-20D-OK');
+    assert.equal(sentPayloads.length, 0);
+
+    // 2. Live run sends bhh_feedback_20d_as with dynamic button 0 only (static button 1 omitted)
+    const liveRes = createMockRes();
+    await handleWhatsAppCron(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-20d-secret' },
+        query: { job: 'feedback', afterDays: '20', template: 'bhh_feedback_20d_as', lang: 'en' },
+        body: {}
+      },
+      liveRes,
+      { db, fetchImpl, nowMs }
+    );
+    assert.equal(liveRes.statusCode, 200);
+    assert.equal(liveRes.body.sent, 1);
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].template.name, 'bhh_feedback_20d_as');
+    assert.equal(sentPayloads[0].template.language.code, 'en');
+    assert.deepEqual(
+      sentPayloads[0].template.components[0].parameters.map((p) => p.text),
+      ['Latika Das', 'BHH-20D-OK', '11/12/2026 at 10:30 AM']
+    );
+    assert.equal(sentPayloads[0].template.components[1].type, 'button');
+    assert.equal(sentPayloads[0].template.components[1].parameters[0].text, 'BHH-20D-OK^AbCdEf123456');
+    assert.ok(db.store.appointments['BHH-20D-OK'].whatsappFeedbackDelayedSent['20d']);
+
+    // 3. Repeat run same IST day is blocked by daily idempotency guard
+    const dupRes = createMockRes();
+    await handleWhatsAppCron(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer cron-20d-secret' },
+        query: { job: 'feedback', afterDays: '20', template: 'bhh_feedback_20d_as', lang: 'en' },
+        body: {}
+      },
+      dupRes,
+      { db, fetchImpl, nowMs }
+    );
+    assert.equal(dupRes.statusCode, 200);
+    assert.equal(dupRes.body.skipped, true);
+    assert.equal(dupRes.body.reason, 'already_ran_today');
+  } finally {
+    clearMetaTemplateCache();
+    if (prevSecret === undefined) delete process.env.WHATSAPP_CRON_SECRET;
+    else process.env.WHATSAPP_CRON_SECRET = prevSecret;
+    if (prevWaba === undefined) delete process.env.WHATSAPP_BUSINESS_ACCOUNT_ID;
+    else process.env.WHATSAPP_BUSINESS_ACCOUNT_ID = prevWaba;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN;
+    else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevPhone === undefined) delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+    else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhone;
+  }
+});
+
 
 

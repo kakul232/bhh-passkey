@@ -76,6 +76,263 @@ function isPricingAnalyticsRequest(req) {
   );
 }
 
+function getTodayIstIso(nowMs) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date(nowMs));
+}
+
+function shiftIsoDate(isoDate, deltaDays) {
+  const match = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const ms = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + deltaDays);
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function parseBoolFlag(val) {
+  return val === true || val === 'true' || val === '1' || val === 1;
+}
+
+/**
+ * Delayed post-visit feedback worker (e.g. ?job=feedback&afterDays=20&template=bhh_feedback_20d_as&lang=en).
+ * Uses existing (status ASC, date ASC) composite index to read only the exact target day's completed visits.
+ */
+async function handleDelayedFeedback(req, res, deps = {}, { afterDays, nowMs }) {
+  const db = deps.db || getAdminDb();
+  const fetchImpl = deps.fetchImpl || fetch;
+  const dryRun = parseBoolFlag(req?.body?.dryRun) || parseBoolFlag(getRawQueryParam(req, 'dryRun'));
+  const force = parseBoolFlag(req?.body?.force) || parseBoolFlag(getRawQueryParam(req, 'force'));
+  const overrideTemplate = String(req?.body?.template || getRawQueryParam(req, 'template') || '').trim();
+  const overrideLang = String(req?.body?.lang || req?.body?.language || getRawQueryParam(req, 'lang') || '').trim();
+
+  const todayIst = getTodayIstIso(nowMs);
+  const targetDateIso = shiftIsoDate(todayIst, -afterDays);
+  const delayedKey = `${afterDays}d`;
+
+  const clinicSettings = await getClinicSettings(db);
+  if (clinicSettings.whatsappAutoFeedbackEnabled === false && !force) {
+    return res.status(200).json({ ok: true, mode: 'delayed', afterDays, skipped: true, reason: 'auto_feedback_disabled' });
+  }
+
+  // Daily idempotency guard per afterDays bucket
+  let stateRef = null;
+  if (!dryRun && !force) {
+    try {
+      const privateCol = db.collection('clinic_private');
+      if (typeof privateCol?.doc === 'function') {
+        stateRef = privateCol.doc(`whatsapp_feedback_delayed_state_${delayedKey}`);
+        const stateSnap = await stateRef.get();
+        if (stateSnap?.exists && stateSnap.data()?.lastRunDateIst === todayIst) {
+          return res.status(200).json({
+            ok: true,
+            mode: 'delayed',
+            afterDays,
+            targetDateIso,
+            todayIst,
+            skipped: true,
+            reason: 'already_ran_today',
+            matched: 0,
+            sent: 0,
+            failed: 0
+          });
+        }
+      }
+    } catch {
+      stateRef = null;
+    }
+  }
+
+  // Exact single-day query backed by composite index (status ASC, date ASC)
+  const snapshot = await db
+    .collection('appointments')
+    .where('status', '==', 'Completed')
+    .where('date', '==', targetDateIso)
+    .limit(100)
+    .get();
+
+  const optOuts = await getWhatsAppOptOuts(db);
+
+  let matched = 0;
+  let sent = 0;
+  let skipped = 0;
+  let failed = 0;
+  const preview = [];
+
+  for (const docSnap of snapshot.docs) {
+    const apt = { id: docSnap.id, ...docSnap.data() };
+
+    if (apt.whatsappOptIn === false || apt.patientFeedback || apt.hasFeedback) {
+      skipped += 1;
+      continue;
+    }
+
+    const delayedMap = apt.whatsappFeedbackDelayedSent && typeof apt.whatsappFeedbackDelayedSent === 'object'
+      ? apt.whatsappFeedbackDelayedSent
+      : {};
+    if (delayedMap[delayedKey]) {
+      skipped += 1;
+      continue;
+    }
+
+    const to = normalizeWhatsAppPhone(apt.patientPhone);
+    if (!isValidWhatsAppPhone(to)) {
+      skipped += 1;
+      continue;
+    }
+
+    if (isPhoneInOptOuts(optOuts, to)) {
+      if (!dryRun) {
+        await writeWhatsAppLog(db, {
+          type: 'feedback_delayed',
+          bookingId: apt.id,
+          to,
+          afterDays,
+          targetDate: targetDateIso,
+          status: 'skipped_opted_out',
+          error: 'skipped_opted_out'
+        });
+      }
+      skipped += 1;
+      continue;
+    }
+
+    let targets;
+    if (overrideTemplate) {
+      targets = [{ templateName: overrideTemplate, languageCode: overrideLang || 'en' }];
+    } else {
+      targets = resolveTemplateTargets('feedback', clinicSettings, apt.preferredLang);
+    }
+
+    matched += 1;
+    if (dryRun) {
+      preview.push({
+        bookingId: apt.id,
+        to,
+        patientName: apt.patientName || '',
+        date: apt.date,
+        templateName: targets[0].templateName,
+        languageCode: targets[0].languageCode
+      });
+      continue;
+    }
+
+    const rxShareToken = await ensureRxShareToken(db, apt);
+    let primaryMessageId = null;
+    let anySuccess = false;
+    let allSkipped = true;
+
+    const effectiveSettings =
+      overrideTemplate && overrideTemplate !== clinicSettings?.whatsappSelectedTemplates?.feedback
+        ? {
+            ...clinicSettings,
+            whatsappTemplateParamMaps: {
+              ...(clinicSettings?.whatsappTemplateParamMaps || {}),
+              feedback: null
+            }
+          }
+        : clinicSettings;
+
+    for (const { templateName, languageCode } of targets) {
+      const { result, resolved } = await sendTemplateMessageWithAutoParams({
+        to,
+        templateName,
+        languageCode,
+        kind: 'feedback',
+        db,
+        fetchImpl,
+        clinicSettings: effectiveSettings,
+        apt,
+        rxShareToken
+      });
+
+      await writeWhatsAppLog(db, {
+        type: 'feedback_delayed',
+        bookingId: apt.id,
+        to,
+        templateName,
+        languageCode,
+        afterDays,
+        targetDate: targetDateIso,
+        text: await resolveTemplateLogText({
+          db,
+          fetchImpl,
+          kind: 'feedback',
+          apt,
+          clinicSettings,
+          languageCode,
+          templateName,
+          bodyText: resolved?.bodyText || null,
+          bodyParamValues: resolved?.bodyParamValues || null,
+          bodyParamMap: resolved?.bodyParamMap || null
+        }),
+        status: result.ok ? 'sent' : (result.skipped ? 'skipped' : 'failed'),
+        messageId: result.messageId || null,
+        error: result.error || result.reason || null
+      });
+
+      if (result.ok) {
+        anySuccess = true;
+        allSkipped = false;
+        if (!primaryMessageId) primaryMessageId = result.messageId || null;
+      } else if (!result.skipped) {
+        allSkipped = false;
+      }
+    }
+
+    if (anySuccess) {
+      await docSnap.ref.update({
+        [`whatsappFeedbackDelayedSent.${delayedKey}`]: new Date(nowMs).toISOString(),
+        [`whatsappFeedbackDelayedMessageId.${delayedKey}`]: primaryMessageId
+      });
+      sent += 1;
+    } else if (allSkipped) {
+      skipped += 1;
+    } else {
+      failed += 1;
+    }
+  }
+
+  if (!dryRun && failed === 0 && stateRef && typeof stateRef.set === 'function') {
+    try {
+      await stateRef.set(
+        {
+          lastRunDateIst: todayIst,
+          lastRunAt: new Date(nowMs).toISOString(),
+          afterDays,
+          targetDateIso,
+          matched,
+          sent,
+          skipped,
+          failed
+        },
+        { merge: true }
+      );
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return res.status(200).json({
+    ok: true,
+    mode: 'delayed',
+    afterDays,
+    todayIst,
+    targetDateIso,
+    template: overrideTemplate || null,
+    lang: overrideTemplate ? (overrideLang || 'en') : null,
+    dryRun,
+    processed: snapshot.docs.length,
+    matched,
+    sent,
+    skipped,
+    failed,
+    ...(dryRun ? { preview } : {})
+  });
+}
+
 /**
  * Scheduled worker to dispatch delayed (or missed immediate) post-visit feedback WhatsApp messages.
  */
@@ -234,6 +491,16 @@ export async function handleProcessFeedbackQueue(req, res, deps = {}) {
   }
 
   try {
+    const rawAfterDays = req?.body?.afterDays ?? getRawQueryParam(req, 'afterDays');
+    if (rawAfterDays !== undefined && rawAfterDays !== null && String(rawAfterDays).trim() !== '') {
+      const parsedAfterDays = Number(rawAfterDays);
+      if (!Number.isInteger(parsedAfterDays) || parsedAfterDays < 1 || parsedAfterDays > 180) {
+        return res.status(400).json({ ok: false, error: 'afterDays must be an integer between 1 and 180.' });
+      }
+      const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+      return handleDelayedFeedback(req, res, deps, { afterDays: parsedAfterDays, nowMs });
+    }
+
     const db = deps.db || getAdminDb();
     const fetchImpl = deps.fetchImpl || fetch;
     const nowMs = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
